@@ -1869,14 +1869,62 @@ function normalizeRemoteImageUrls(content) {
   }
   return out;
 }
+var FIGURE_BLOCK = /<figure\b[^>]*>\s*<source\b[^>]*\/>\s*<\/figure>/gi;
+function collectRemoteFileAttachments(content) {
+  const refs = [];
+  const lines = content.split("\n");
+  let fenced = false;
+  const scan = (chunk) => {
+    FIGURE_BLOCK.lastIndex = 0;
+    let match = FIGURE_BLOCK.exec(chunk);
+    while (match) {
+      const raw = match[0];
+      const attrs = raw;
+      const name = decodeXmlText(/(?:\bname\s*=\s*)"([^"]*)"/i.exec(attrs)?.[1] ?? "").trim();
+      const token = /(?:\btoken\s*=\s*)"([^"]*)"/i.exec(attrs)?.[1] ?? "";
+      const mime = /(?:\bmime\s*=\s*)"([^"]*)"/i.exec(attrs)?.[1] ?? "";
+      if (token)
+        refs.push({ raw, name: name || token, token, mime });
+      match = FIGURE_BLOCK.exec(chunk);
+    }
+  };
+  let buffer = "";
+  for (const line of lines) {
+    if (FENCE.test(line)) {
+      fenced = !fenced;
+      scan(buffer);
+      buffer = "";
+      continue;
+    }
+    if (fenced)
+      continue;
+    buffer += `${line}
+`;
+  }
+  scan(buffer);
+  return refs;
+}
 function normalizeImagesForCompare(content) {
   const slot = (token) => `{{img:${token.slice(-8)}}}`;
-  return content.replace(MARKDOWN_IMAGE, (raw, _alt, url) => {
+  const withImages = content.replace(MARKDOWN_IMAGE, (raw, _alt, url) => {
     const token = extractMediaToken(url);
     return token ? slot(token) : raw;
   }).replace(WIKI_IMAGE, (raw, linkpath) => {
     const match = /(?:^|\/)image-([A-Za-z0-9_-]+)\.[A-Za-z0-9]+$/i.exec(linkpath.trim());
     return match ? slot(match[1]) : raw;
+  });
+  return withImages.replace(FIGURE_BLOCK, (raw) => {
+    const name = /(?:\bname\s*=\s*)"([^"]*)"/i.exec(raw)?.[1];
+    return name ? `{{file:${decodeXmlText(name).trim()}}}` : raw;
+  }).replace(/\[([^\]\n]+)\]\(\s*<?(?:attachments\/)?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)/g, (raw, label, target) => {
+    if (/^https?:\/\//i.test(target))
+      return raw;
+    if (!/^(attachments\/)?[^/]+$/.test(target))
+      return raw;
+    return `{{file:${decodeXmlText(label).trim()}}}`;
+  }).replace(/\[\[([^\]|]+?)(?:\|[^\]]*)?\]\]/g, (raw, linkpath) => {
+    const base = linkpath.trim().split("/").pop() ?? linkpath.trim();
+    return /\.[A-Za-z0-9]+$/.test(base) ? `{{file:${base}}}` : raw;
   });
 }
 var unescapeImageMarkup = {
@@ -1935,6 +1983,24 @@ var imageDownload = {
     return out;
   }
 };
+var feishuFileAttachment = {
+  id: "feishu-file-attachment",
+  description: '\u4E0B\u884C\uFF1A\u628A\u98DE\u4E66\u7684\u6587\u4EF6\u9644\u4EF6\u5757 <figure><source name="\u2026" token="\u2026"/></figure> \u4E0B\u8F7D\u5230\u672C\u5730\u9644\u4EF6\u76EE\u5F55\uFF0C\u5E76\u6539\u5199\u6210\u53EF\u70B9\u51FB\u7684\u94FE\u63A5 [\u6587\u4EF6\u540D](\u9644\u4EF6\u8DEF\u5F84)\u3002\u9700\u8981 docs:document.media:download \u6743\u9650\uFF1B\u4E0B\u8F7D\u5931\u8D25\u65F6\u4FDD\u7559\u539F\u59CB\u5757\u5E76\u5728\u62A5\u544A\u91CC\u8BF4\u660E\uFF0C\u4E0D\u4F1A\u8BA9\u6574\u6B21\u62C9\u53D6\u5931\u8D25\u3002',
+  defaultEnabled: true,
+  apply: (input, ctx) => {
+    const downloads = ctx.fileDownloads;
+    if (!downloads || downloads.size === 0)
+      return input;
+    let out = input;
+    for (const [raw, localPath] of downloads) {
+      if (!localPath)
+        continue;
+      const label = /(?:\bname\s*=\s*)"([^"]*)"/i.exec(raw)?.[1] ?? localPath.split("/").pop() ?? localPath;
+      out = out.split(raw).join(`[${decodeXmlText(label)}](${encodeURI(localPath)})`);
+    }
+    return out;
+  }
+};
 var BUILT_IN_RULES = {
   toFeishu: [
     sourceDiagnostics,
@@ -1949,7 +2015,7 @@ var BUILT_IN_RULES = {
     footnoteDowngrade,
     imageUpload
   ],
-  toObsidian: [feishuCalloutConvert, feishuCiteConvert, unescapeImageMarkup, dropTitleHeading, bookmarkToLink, restoreNativeMath, mathEscapeHash, mathTrimInlineSpaces, imageDownload, restoreImageRef]
+  toObsidian: [feishuCalloutConvert, feishuCiteConvert, unescapeImageMarkup, dropTitleHeading, bookmarkToLink, restoreNativeMath, mathEscapeHash, mathTrimInlineSpaces, imageDownload, feishuFileAttachment, restoreImageRef]
 };
 function entryOf(rule) {
   return { id: rule.id, enabled: rule.defaultEnabled, description: rule.description };
@@ -2027,6 +2093,14 @@ async function loadRules(adapter, logger) {
     const rules = parseRulesFile(await adapter.read(path), warnings);
     for (const warning of warnings)
       logger?.warn(`\u8F6C\u6362\u89C4\u5219\uFF1A${warning}`);
+    if (warnings.some((warning) => warning.includes("\u7F3A\u5C11"))) {
+      try {
+        await writeRulesFile(adapter, rules);
+        logger?.info(`\u8F6C\u6362\u89C4\u5219\u6587\u4EF6\u5DF2\u8865\u5145\u65B0\u589E\u7684\u5185\u7F6E\u89C4\u5219\uFF1A${RULES_PATH}`);
+      } catch (error) {
+        logger?.warn(`\u56DE\u5199\u8F6C\u6362\u89C4\u5219\u6587\u4EF6\u5931\u8D25\uFF08\u672C\u8F6E\u89C4\u5219\u5DF2\u751F\u6548\uFF09\uFF1A${String(error)}`);
+      }
+    }
     return rules;
   } catch (error) {
     logger?.warn(`\u8F6C\u6362\u89C4\u5219\u6587\u4EF6\u65E0\u6CD5\u89E3\u6790\uFF0C\u672C\u6B21\u4F7F\u7528\u5185\u7F6E\u9ED8\u8BA4\u503C\uFF08\u6587\u4EF6\u672A\u6539\u52A8\uFF09\uFF1A${String(error)}`);
@@ -4721,6 +4795,9 @@ async function executeDocPlan(plan, ctx, options) {
             relPath: entry.relPath,
             warnings: imageWarnings
           });
+          const fileDownloads = await prepareRemoteFileAttachments(ctx, fetched, {
+            warnings: imageWarnings
+          });
           const pulled = applyRules(
             "toObsidian",
             fetched,
@@ -4730,6 +4807,7 @@ async function executeDocPlan(plan, ctx, options) {
               localContent: localTextBefore,
               attachmentLinkStyle: settings.attachmentLinkStyle,
               imageDownloads,
+              fileDownloads,
               warnings: imageWarnings
             },
             ctx.rules
@@ -5280,6 +5358,62 @@ async function prepareRemoteImages(ctx, fetched, options) {
     }
     if (localPath)
       map.set(ref.raw, localPath);
+  }
+  return map;
+}
+function attachmentFileName(rawName, token) {
+  const clean = rawName.replace(/[\\/:*?"<>|\x00-\x1f]/g, "").trim();
+  return clean || `attachment-${token.slice(-8)}`;
+}
+async function prepareRemoteFileAttachments(ctx, fetched, options) {
+  const map = /* @__PURE__ */ new Map();
+  if (!ruleEnabled(ctx.rules, "toObsidian", "feishu-file-attachment"))
+    return map;
+  const refs = collectRemoteFileAttachments(fetched);
+  if (refs.length === 0)
+    return map;
+  const folder = prefixLocalPath(
+    ctx.settings.localFolder ?? "",
+    ctx.settings.attachmentFolder.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "")
+  );
+  const seenTokens = /* @__PURE__ */ new Set();
+  for (const ref of refs) {
+    if (seenTokens.has(ref.token)) {
+      const known = map.get([...map.keys()].find((raw) => raw.includes(`token="${ref.token}"`)) ?? "");
+      if (known)
+        map.set(ref.raw, known);
+      continue;
+    }
+    seenTokens.add(ref.token);
+    try {
+      const downloaded = await downloadDocMedia(ctx.client, ref.token);
+      if (downloaded.bytes.byteLength > REMOTE_IMAGE_MAX_BYTES) {
+        options.warnings.push(`\u9644\u4EF6 ${ref.name} \u8D85\u8FC7 20MB\uFF0C\u5DF2\u8DF3\u8FC7\uFF08\u5F15\u7528\u4FDD\u6301\u539F\u6837\uFF09`);
+        continue;
+      }
+      const hash = await ctx.hashBytes(downloaded.bytes);
+      const known = await knownImagePath(ctx, hash);
+      let localPath;
+      if (known) {
+        localPath = known;
+        ctx.logger.debug(`\u9644\u4EF6 ${ref.name} \u4E0E\u672C\u5730\u5DF2\u6709\u6587\u4EF6\u5185\u5BB9\u4E00\u81F4\uFF0C\u590D\u7528 ${known}`);
+      } else {
+        const name = attachmentFileName(ref.name, ref.token);
+        const candidate = await resolveAttachmentPath(ctx, folder, name, downloaded.bytes);
+        if (!candidate) {
+          options.warnings.push(`\u9644\u4EF6 ${name} \u540C\u540D\u6587\u4EF6\u8FC7\u591A\uFF0C\u672A\u843D\u76D8\uFF08\u5F15\u7528\u4FDD\u6301\u539F\u6837\uFF09`);
+          continue;
+        }
+        if (!existsLocally2(ctx.app, candidate))
+          await writeLocalBytes(ctx.app, candidate, downloaded.bytes);
+        localPath = candidate;
+      }
+      ctx.state.images[ref.token] = { path: localPath, token: ref.token, hash, at: Date.now() };
+      ctx.logger.info(`\u5DF2\u4E0B\u8F7D\u8FDC\u7AEF\u9644\u4EF6 ${ref.name} \u2192 ${localPath}`);
+      map.set(ref.raw, localPath);
+    } catch (error) {
+      options.warnings.push(`\u9644\u4EF6 ${ref.name} \u4E0B\u8F7D\u5931\u8D25\uFF08${describeError(error)}\uFF09\uFF0C\u5F15\u7528\u4FDD\u6301\u539F\u6837`);
+    }
   }
   return map;
 }

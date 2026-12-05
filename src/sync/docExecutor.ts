@@ -2,7 +2,7 @@ import { assertRemoteAbsent } from "./guards";
 import type { App } from "obsidian";
 import { TFile } from "obsidian";
 import type { LocalImageUpload, RemoteImageRef, ResolvedImage, RuleContext, RulesFile } from "../convert/rules";
-import { applyRules, collectRemoteImages, normalizeObsidianMath, publishRulesFingerprint, ruleEnabled, sameAfterCosmeticRules } from "../convert/rules";
+import { applyRules, collectRemoteFileAttachments, collectRemoteImages, normalizeObsidianMath, publishRulesFingerprint, ruleEnabled, sameAfterCosmeticRules } from "../convert/rules";
 import { buildMarkdownContent, createDocumentFromMarkdown, fetchDocumentMarkdown, updateDocumentFromMarkdown } from "../feishu/docs";
 import type { DocImageBlock, DocNewBlock } from "../feishu/docImages";
 import {
@@ -345,6 +345,10 @@ export async function executeDocPlan(
             relPath: entry.relPath,
             warnings: imageWarnings,
           });
+          // 二开：文件附件（<figure> 块）下载到同一附件目录，与图片同一素材端点
+          const fileDownloads = await prepareRemoteFileAttachments(ctx, fetched, {
+            warnings: imageWarnings,
+          });
           const pulled = applyRules(
             "toObsidian",
             fetched,
@@ -354,6 +358,7 @@ export async function executeDocPlan(
               localContent: localTextBefore,
               attachmentLinkStyle: settings.attachmentLinkStyle,
               imageDownloads,
+              fileDownloads,
               warnings: imageWarnings,
             },
             ctx.rules,
@@ -955,6 +960,71 @@ async function prepareRemoteImages(
       if (localPath) pathByToken.set(token, localPath);
     }
     if (localPath) map.set(ref.raw, localPath);
+  }
+  return map;
+}
+
+/** 二开：附件文件名（保留原扩展名；非法字符已在 source name 里少见，仍做一次净化）。 */
+function attachmentFileName(rawName: string, token: string): string {
+  const clean = rawName.replace(/[\\/:*?"<>|\x00-\x1f]/g, "").trim();
+  return clean || `attachment-${token.slice(-8)}`;
+}
+
+/** 二开下行编排：解析取回内容里的文件附件块（<figure>）→ 用素材接口下载到附件目录 → 交给 feishu-file-attachment 规则改写。 */
+async function prepareRemoteFileAttachments(
+  ctx: DocExecutionContext,
+  fetched: string,
+  options: { warnings: string[] },
+): Promise<Map<string, string>> {
+  const map = new Map<string, string>();
+  if (!ruleEnabled(ctx.rules, "toObsidian", "feishu-file-attachment")) return map;
+  const refs = collectRemoteFileAttachments(fetched);
+  if (refs.length === 0) return map;
+
+  const folder = prefixLocalPath(
+    ctx.settings.localFolder ?? "",
+    ctx.settings.attachmentFolder.replace(/\\/g, "/").replace(/^\/+|\/+$/g, ""),
+  );
+
+  const seenTokens = new Set<string>();
+  for (const ref of refs) {
+    if (seenTokens.has(ref.token)) {
+      // 同一附件在文档里被引用多次：复用第一次的落盘路径
+      const known = map.get([...map.keys()].find((raw) => raw.includes(`token="${ref.token}"`)) ?? "");
+      if (known) map.set(ref.raw, known);
+      continue;
+    }
+    seenTokens.add(ref.token);
+    try {
+      const downloaded = await downloadDocMedia(ctx.client, ref.token);
+      if (downloaded.bytes.byteLength > REMOTE_IMAGE_MAX_BYTES) {
+        options.warnings.push(`附件 ${ref.name} 超过 20MB，已跳过（引用保持原样）`);
+        continue;
+      }
+      const hash = await ctx.hashBytes(downloaded.bytes);
+      // 同内容复用已有文件（之前下载过的附件，或上传用的原文件）
+      const known = await knownImagePath(ctx, hash);
+      let localPath: string | undefined;
+      if (known) {
+        localPath = known;
+        ctx.logger.debug(`附件 ${ref.name} 与本地已有文件内容一致，复用 ${known}`);
+      } else {
+        const name = attachmentFileName(ref.name, ref.token);
+        const candidate = await resolveAttachmentPath(ctx, folder, name, downloaded.bytes);
+        if (!candidate) {
+          options.warnings.push(`附件 ${name} 同名文件过多，未落盘（引用保持原样）`);
+          continue;
+        }
+        if (!existsLocally(ctx.app, candidate)) await writeLocalBytes(ctx.app, candidate, downloaded.bytes);
+        localPath = candidate;
+      }
+      // 复用 images 状态表做 token→路径 的内容去重（功能上是"素材"表，图片与附件共用）
+      ctx.state.images[ref.token] = { path: localPath, token: ref.token, hash, at: Date.now() };
+      ctx.logger.info(`已下载远端附件 ${ref.name} → ${localPath}`);
+      map.set(ref.raw, localPath);
+    } catch (error) {
+      options.warnings.push(`附件 ${ref.name} 下载失败（${describeError(error)}），引用保持原样`);
+    }
   }
   return map;
 }

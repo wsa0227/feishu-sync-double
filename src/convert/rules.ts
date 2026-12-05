@@ -30,6 +30,8 @@ export interface RuleContext {
   imageUploads?: LocalImageUpload[];
   /** 下行：远程图片引用原文 → 本地 vault 路径（执行器下载好再交给规则改写） */
   imageDownloads?: Map<string, string>;
+  /** 二开：下行：文件附件块原文 → 本地 vault 路径（执行器下载好再交给规则改写） */
+  fileDownloads?: Map<string, string>;
   /** 下行：附件链接写法。shortest = 只写文件名（与 Obsidian「最短路径」一致），path = 带附件目录前缀 */
   attachmentLinkStyle?: "shortest" | "path";
   /** 规则跳过/降级的原因，执行器会写进报告与日志 */
@@ -466,6 +468,52 @@ export function normalizeRemoteImageUrls(content: string): string {
   return out;
 }
 
+/** 二开：取回内容里的文件附件块（<figure><source name mime size token/></figure>）。 */
+export interface RemoteFileAttachment {
+  /** 块的原文（整个 <figure>…</figure>） */
+  raw: string;
+  /** 附件原始文件名 */
+  name: string;
+  /** 素材 token，可直接用于 /drive/v1/medias/{token}/download */
+  token: string;
+  mime: string;
+}
+
+const FIGURE_BLOCK = /<figure\b[^>]*>\s*<source\b[^>]*\/>\s*<\/figure>/gi;
+
+/** 收集取回内容里的文件附件块（跳过围栏代码块内部的示例）。 */
+export function collectRemoteFileAttachments(content: string): RemoteFileAttachment[] {
+  const refs: RemoteFileAttachment[] = [];
+  const lines = content.split("\n");
+  let fenced = false;
+  const scan = (chunk: string): void => {
+    FIGURE_BLOCK.lastIndex = 0;
+    let match = FIGURE_BLOCK.exec(chunk);
+    while (match) {
+      const raw = match[0];
+      const attrs = raw;
+      const name = decodeXmlText(/(?:\bname\s*=\s*)"([^"]*)"/i.exec(attrs)?.[1] ?? "").trim();
+      const token = /(?:\btoken\s*=\s*)"([^"]*)"/i.exec(attrs)?.[1] ?? "";
+      const mime = /(?:\bmime\s*=\s*)"([^"]*)"/i.exec(attrs)?.[1] ?? "";
+      if (token) refs.push({ raw, name: name || token, token, mime });
+      match = FIGURE_BLOCK.exec(chunk);
+    }
+  };
+  let buffer = "";
+  for (const line of lines) {
+    if (FENCE.test(line)) {
+      fenced = !fenced;
+      scan(buffer);
+      buffer = "";
+      continue;
+    }
+    if (fenced) continue;
+    buffer += `${line}\n`;
+  }
+  scan(buffer);
+  return refs;
+}
+
 /**
  * 二开：首次对接比较用。把两种图片引用都归一到"素材槽位"再比：
  * - 远端取回形态 `![](…/file/<token>)` → `{{img:<token 尾 8 位>}}`
@@ -475,7 +523,7 @@ export function normalizeRemoteImageUrls(content: string): string {
  */
 export function normalizeImagesForCompare(content: string): string {
   const slot = (token: string): string => `{{img:${token.slice(-8)}}}`;
-  return content
+  const withImages = content
     .replace(MARKDOWN_IMAGE, (raw: string, _alt: string, url: string) => {
       const token = extractMediaToken(url);
       return token ? slot(token) : raw;
@@ -483,6 +531,22 @@ export function normalizeImagesForCompare(content: string): string {
     .replace(WIKI_IMAGE, (raw: string, linkpath: string) => {
       const match = /(?:^|\/)image-([A-Za-z0-9_-]+)\.[A-Za-z0-9]+$/i.exec(linkpath.trim());
       return match ? slot(match[1]) : raw;
+    });
+  // 二开：文件附件同理——计划期是 <figure> 块，本地是 [文件名](附件路径)，按文件名槽位归一
+  return withImages
+    .replace(FIGURE_BLOCK, (raw: string) => {
+      const name = /(?:\bname\s*=\s*)"([^"]*)"/i.exec(raw)?.[1];
+      return name ? `{{file:${decodeXmlText(name).trim()}}}` : raw;
+    })
+    .replace(/\[([^\]\n]+)\]\(\s*<?(?:attachments\/)?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)/g, (raw: string, label: string, target: string) => {
+      // 只归一"指向附件目录内文件"的普通链接；外部 http(s) 链接不动
+      if (/^https?:\/\//i.test(target)) return raw;
+      if (!/^(attachments\/)?[^/]+$/.test(target)) return raw;
+      return `{{file:${decodeXmlText(label).trim()}}}`;
+    })
+    .replace(/\[\[([^\]|]+?)(?:\|[^\]]*)?\]\]/g, (raw: string, linkpath: string) => {
+      const base = linkpath.trim().split("/").pop() ?? linkpath.trim();
+      return /\.[A-Za-z0-9]+$/.test(base) ? `{{file:${base}}}` : raw;
     });
 }
 
@@ -556,6 +620,27 @@ const imageDownload: BuiltInRule = {
   },
 };
 
+/** 二开：飞书文件附件块 → 下载后改写成可点击链接 [文件名](本地路径)。 */
+const feishuFileAttachment: BuiltInRule = {
+  id: "feishu-file-attachment",
+  description:
+    "下行：把飞书的文件附件块 <figure><source name=\"…\" token=\"…\"/></figure> 下载到本地附件目录，" +
+    "并改写成可点击的链接 [文件名](附件路径)。需要 docs:document.media:download 权限；" +
+    "下载失败时保留原始块并在报告里说明，不会让整次拉取失败。",
+  defaultEnabled: true,
+  apply: (input, ctx) => {
+    const downloads = ctx.fileDownloads;
+    if (!downloads || downloads.size === 0) return input;
+    let out = input;
+    for (const [raw, localPath] of downloads) {
+      if (!localPath) continue;
+      const label = /(?:\bname\s*=\s*)"([^"]*)"/i.exec(raw)?.[1] ?? localPath.split("/").pop() ?? localPath;
+      out = out.split(raw).join(`[${decodeXmlText(label)}](${encodeURI(localPath)})`);
+    }
+    return out;
+  },
+};
+
 export const BUILT_IN_RULES: Record<RuleDirection, BuiltInRule[]> = {
   toFeishu: [
     sourceDiagnostics,
@@ -570,7 +655,7 @@ export const BUILT_IN_RULES: Record<RuleDirection, BuiltInRule[]> = {
     footnoteDowngrade,
     imageUpload,
   ],
-  toObsidian: [feishuCalloutConvert, feishuCiteConvert, unescapeImageMarkup, dropTitleHeading, bookmarkToLink, restoreNativeMath, mathEscapeHash, mathTrimInlineSpaces, imageDownload, restoreImageRef],
+  toObsidian: [feishuCalloutConvert, feishuCiteConvert, unescapeImageMarkup, dropTitleHeading, bookmarkToLink, restoreNativeMath, mathEscapeHash, mathTrimInlineSpaces, imageDownload, feishuFileAttachment, restoreImageRef],
 };
 
 function entryOf(rule: BuiltInRule): RuleEntry {
@@ -650,6 +735,15 @@ export async function loadRules(adapter: DataAdapter, logger?: Logger): Promise<
     const warnings: string[] = [];
     const rules = parseRulesFile(await adapter.read(path), warnings);
     for (const warning of warnings) logger?.warn(`转换规则：${warning}`);
+    // 二开：合并出新增的内置规则后回写文件，让新规则在规则文件里可见、可关（否则永远藏在内存里）
+    if (warnings.some((warning) => warning.includes("缺少"))) {
+      try {
+        await writeRulesFile(adapter, rules);
+        logger?.info(`转换规则文件已补充新增的内置规则：${RULES_PATH}`);
+      } catch (error) {
+        logger?.warn(`回写转换规则文件失败（本轮规则已生效）：${String(error)}`);
+      }
+    }
     return rules;
   } catch (error) {
     logger?.warn(`转换规则文件无法解析，本次使用内置默认值（文件未改动）：${String(error)}`);

@@ -2533,6 +2533,51 @@ async function main(): Promise<void> {
     }
   });
 
+  await scenario("15f 文档模式：文件附件（<figure> 块）下载到附件目录并改写为可点击链接", async () => {
+    const fake = new FakeFeishu({ seedRootNode: false });
+    __setRequestUrlHandler(fake.handler);
+    try {
+      const skillBytes = Buffer.from("# SKILL\n这是 SKILL.md 附件的内容。\n", "utf8");
+      const sqlBytes = Buffer.from("CREATE TABLE demo (id bigint);\n", "utf8");
+      fake.media.set("fileTokAAA111", { bytes: skillBytes, fileName: "SKILL.md" });
+      fake.media.set("fileTokBBB222", { bytes: sqlBytes, fileName: "护理计划表设计.sql" });
+      fake.seedWikiDocument({
+        title: "带附件的讲义",
+        content:
+          "<title>带附件的讲义</title>\n" +
+          '接口文档见附件：<figure view-type="Preview"><source name="SKILL.md" mime="text/markdown" size="32" token="fileTokAAA111"/></figure>\n' +
+          '建表脚本见附件：<figure view-type="Preview"><source name="护理计划表设计.sql" size="30" token="fileTokBBB222"/></figure>\n',
+      });
+
+      const vaultRoot = path.join(TMP_ROOT, "vault-doc-attachments");
+      fs.mkdirSync(vaultRoot, { recursive: true });
+      const h = createDocHarness(fake, vaultRoot, { localFolder: "" });
+
+      const first = await runDocRound(h, "文件附件第 1 轮：全新拉取", "pull");
+      eq(first.result.plan.counts["create-local"] ?? 0, 1, "create-local 数量");
+      const text = readVaultFile("带附件的讲义.md", vaultRoot);
+      ok(text.includes("[SKILL.md](attachments/SKILL.md)"), `SKILL.md 应改写为可点击链接：${text.split("\n").filter(l => l.includes("SKILL")).join(" / ")}`);
+      const sqlLink = /\[护理计划表设计\.sql\]\(([^)]+)\)/.exec(text);
+      ok(sqlLink && decodeURIComponent(sqlLink[1]) === "attachments/护理计划表设计.sql", `sql 附件改写为链接（中文路径百分号编码后可解码还原）：${sqlLink?.[1] ?? text}`);
+      ok(!text.includes("<figure"), "不应残留 figure 标签");
+      eq(fs.readFileSync(path.join(vaultRoot, "attachments", "SKILL.md"), "utf8"), skillBytes.toString("utf8"), "SKILL.md 落盘内容一致");
+      eq(fs.readFileSync(path.join(vaultRoot, "attachments", "护理计划表设计.sql"), "utf8"), sqlBytes.toString("utf8"), "sql 落盘保留原扩展名");
+      eq(h.settings.state.images["fileTokAAA111"]?.path, "attachments/SKILL.md", "附件 token 入状态表（复用去重）");
+
+      // 清映射重对接：附件走内容复用，链接形态与首次一致，不误报冲突
+      h.settings.state.docRecords = {};
+      h.settings.state.images = {};
+      const second = await runDocRound(h, "文件附件第 2 轮：清映射重对接", "pull");
+      eq(second.result.plan.counts.link ?? 0, 1, "附件链接与正文归一后应判 link");
+      eq(second.result.plan.counts.conflict ?? 0, 0, "文件附件不引发首次对接误报");
+      eq((fs.readFileSync(path.join(vaultRoot, "attachments", "SKILL.md"))).length, skillBytes.length, "附件未被重复写坏");
+
+      return "SKILL.md/.sql 附件下载到 attachments 并改写为可点击链接；清映射重对接 link=1、conflict=0";
+    } finally {
+      __setRequestUrlHandler(docFake.handler);
+    }
+  });
+
   await scenario("16 文档模式：无改动重跑（0 次写请求，全部 skip）", async () => {
     const { result, delta } = await runDocRound(dh, "文档模式第 2 轮：没有任何改动");
 
@@ -2676,7 +2721,7 @@ async function main(): Promise<void> {
       "source-format-diagnostics|image-ref-normalize|tab-indent-to-spaces|math-escape-hash|math-trim-inline-spaces|inline-formula-to-block|block-formula-own-paragraph|list-exit-after-hardbreak|native-math|footnote-downgrade|image-upload",
       "默认上行规则",
     );
-    eq(rules.toObsidian.map((rule) => rule.id).join("|"), "feishu-callout-convert|feishu-cite-convert|unescape-image-markup|drop-title-heading|bookmark-to-link|restore-native-math|math-escape-hash|math-trim-inline-spaces|image-download|restore-image-ref", "默认下行规则");
+    eq(rules.toObsidian.map((rule) => rule.id).join("|"), "feishu-callout-convert|feishu-cite-convert|unescape-image-markup|drop-title-heading|bookmark-to-link|restore-native-math|math-escape-hash|math-trim-inline-spaces|image-download|feishu-file-attachment|restore-image-ref", "默认下行规则");
     ok(rules.toFeishu.every((rule) => Boolean(rule.description)), "每条规则都要有 description");
     for (const rule of rules.toFeishu) {
       if (rule.id === "image-ref-normalize") rule.enabled = false;
