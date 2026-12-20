@@ -8,3 +8,4 @@ dist/
 
 *.har
 .acl-recovery/
+batch-whiteboard.cjs
