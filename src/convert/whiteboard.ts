@@ -52,22 +52,32 @@ function linesOf(value: string): string[] {
   return value.replace(/\r/g, "").split("\n").map((line) => line.trimEnd()).filter((line) => line.length > 0).slice(0, 12);
 }
 
-function shapeElement(shapeType: string, box: { x: number; y: number; w: number; h: number }, fill: string, stroke: string): string {
+function shapeElement(shapeType: string, box: { x: number; y: number; w: number; h: number }, fill: string, stroke: string, dash?: string): string {
   const cx = box.x + box.w / 2;
   const cy = box.y + box.h / 2;
   const w = Math.max(2, box.w);
   const h = Math.max(2, box.h);
+  const dashAttr = dash ? ` stroke-dasharray="${dash}"` : "";
+  const strokeAttr = stroke === "none" ? ' stroke="none"' : ` stroke="${stroke}" stroke-width="1.5"${dashAttr}`;
   if (shapeType.includes("ellipse") || shapeType.includes("circle") || shapeType.includes("oval")) {
-    return `<ellipse cx="${cx}" cy="${cy}" rx="${w / 2}" ry="${h / 2}" fill="${fill}" stroke="${stroke}" stroke-width="1.5" />`;
+    return `<ellipse cx="${cx}" cy="${cy}" rx="${w / 2}" ry="${h / 2}" fill="${fill}"${strokeAttr} />`;
   }
   if (shapeType.includes("diamond")) {
-    return `<polygon points="${cx},${box.y} ${box.x + box.w},${cy} ${cx},${box.y + box.h} ${box.x},${cy}" fill="${fill}" stroke="${stroke}" stroke-width="1.5" />`;
+    return `<polygon points="${cx},${box.y} ${box.x + box.w},${cy} ${cx},${box.y + box.h} ${box.x},${cy}" fill="${fill}"${strokeAttr} />`;
   }
   if (shapeType.includes("triangle")) {
-    return `<polygon points="${cx},${box.y} ${box.x + box.w},${box.y + box.h} ${box.x},${box.y + box.h}" fill="${fill}" stroke="${stroke}" stroke-width="1.5" />`;
+    return `<polygon points="${cx},${box.y} ${box.x + box.w},${box.y + box.h} ${box.x},${box.y + box.h}" fill="${fill}"${strokeAttr} />`;
   }
   const radius = Math.min(12, w / 4, h / 4);
-  return `<rect x="${box.x}" y="${box.y}" width="${w}" height="${h}" rx="${radius}" fill="${fill}" stroke="${stroke}" stroke-width="1.5" />`;
+  return `<rect x="${box.x}" y="${box.y}" width="${w}" height="${h}" rx="${radius}" fill="${fill}"${strokeAttr} />`;
+}
+
+/** 边框样式 → SVG dasharray；"none" 表示无边框。 */
+function borderDashOf(style: { border_style?: unknown } | undefined): string | undefined {
+  const value = String(style?.border_style ?? "solid").toLowerCase();
+  if (value === "dash" || value === "dashed") return "6 4";
+  if (value === "dot" || value === "dotted") return "2 3";
+  return undefined;
 }
 
 /** 节点文字样式（实测 text 对象），带宽松回退。 */
@@ -217,7 +227,7 @@ export function renderWhiteboardSvg(nodes: WhiteboardNode[]): string | undefined
   }
 
   const parts: string[] = [];
-  const connectorSegments: Array<{ from: { x: number; y: number }; to: { x: number; y: number }; points: Array<{ x: number; y: number }>; arrowEnd: boolean; arrowStart: boolean; color: string }> = [];
+  const connectorSegments: Array<{ from: { x: number; y: number }; to: { x: number; y: number }; points: Array<{ x: number; y: number }>; arrowEnd: boolean; arrowStart: boolean; color: string; dash?: string }> = [];
 
   for (const node of ordered) {
     const type = String(node.type ?? "").toLowerCase();
@@ -254,6 +264,7 @@ export function renderWhiteboardSvg(nodes: WhiteboardNode[]): string | undefined
         .filter((point): point is { x: number; y: number } => point.x !== undefined && point.y !== undefined)
         .map((point) => ({ x: box.x + point.x, y: box.y + point.y }));
       const color = typeof node.style?.border_color === "string" && node.style.border_color ? node.style.border_color : "#4C6B8A";
+      const dash = borderDashOf(node.style);
       connectorSegments.push({
         from,
         to,
@@ -261,11 +272,12 @@ export function renderWhiteboardSvg(nodes: WhiteboardNode[]): string | undefined
         arrowEnd: String(connector.end?.arrow_style ?? "").includes("arrow"),
         arrowStart: String(connector.start?.arrow_style ?? "").includes("arrow"),
         color,
+        dash,
       });
       continue;
     }
 
-    if (type === "text_shape") {
+    if (type === "text_shape" || type === "text") {
       const style = textStyleOf(node, 14);
       if (style.lines.length === 0) continue;
       const lineHeight = style.fontSize * 1.35;
@@ -275,16 +287,35 @@ export function renderWhiteboardSvg(nodes: WhiteboardNode[]): string | undefined
       continue;
     }
 
+    // image 节点：token 字段可能直接内嵌完整 SVG 文档（图标类），按节点尺寸缩放嵌入
+    if (type === "image") {
+      const tokenValue = typeof node.image?.token === "string" ? node.image.token : "";
+      if (tokenValue.includes("<svg")) {
+        const start = tokenValue.indexOf("<svg");
+        const end = tokenValue.lastIndexOf("</svg>");
+        if (start !== -1 && end !== -1) {
+          let inner = tokenValue.slice(start, end + 6);
+          inner = inner.replace(/\swidth="[^"]*"/, ` x="${box.x}" y="${box.y}" width="${box.w}"`);
+          inner = inner.replace(/\sheight="[^"]*"/, ` height="${box.h}"`);
+          parts.push(inner);
+        }
+      }
+      continue;
+    }
+
     // 形状节点：type="shape"（或带 composite_shape 的其他类型）
     const shapeType = String(node.composite_shape?.type ?? node.shape_type ?? node.shape ?? "rect").toLowerCase();
     if (type && type !== "shape" && !node.composite_shape && !node.shape_type && !node.shape) {
       // 陌生类型且没有任何形状特征：跳过
       continue;
     }
-    const style = node.style as { fill_color?: unknown; border_color?: unknown } | undefined;
-    const fill = typeof style?.fill_color === "string" && style.fill_color ? style.fill_color : "#EAF2FF";
+    const style = node.style as { fill_color?: unknown; border_color?: unknown; fill_opacity?: unknown; border_style?: unknown } | undefined;
+    // 填充：显式颜色才用；没写或透明度 0 → 透明（贴近画板原样，避免默认蓝底）
+    const fill = typeof style?.fill_color === "string" && style.fill_color && style.fill_color !== "none"
+      ? style.fill_color
+      : style?.fill_opacity === 0 ? "none" : "none";
     const stroke = typeof style?.border_color === "string" && style.border_color ? style.border_color : "#4C6B8A";
-    parts.push(shapeElement(shapeType, box, fill, stroke));
+    parts.push(shapeElement(shapeType, box, fill, stroke, borderDashOf(style)));
 
     const inner = textStyleOf(node, 14);
     if (inner.lines.length > 0) {
@@ -302,7 +333,8 @@ export function renderWhiteboardSvg(nodes: WhiteboardNode[]): string | undefined
     const path = points.map((point, index) => `${index === 0 ? "M" : "L"}${point.x},${point.y}`).join(" ");
     const markerEnd = segment.arrowEnd ? ' marker-end="url(#feishu-wb-arrow)"' : "";
     const markerStart = segment.arrowStart ? ' marker-start="url(#feishu-wb-arrow-rev)"' : "";
-    return `<path d="${path}" fill="none" stroke="${escapeXml(segment.color)}" stroke-width="1.5"${markerEnd}${markerStart} />`;
+    const dash = segment.dash ? ` stroke-dasharray="${segment.dash}"` : "";
+    return `<path d="${path}" fill="none" stroke="${escapeXml(segment.color)}" stroke-width="1.5"${dash}${markerEnd}${markerStart} />`;
   });
 
   if (parts.length === 0 && connectorMarkup.length === 0) return undefined;
