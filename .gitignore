@@ -7,3 +7,4 @@ dist/
 步骤图片/
 
 *.har
+.acl-recovery/
