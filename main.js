@@ -6362,6 +6362,7 @@ var AddWikiModal = class extends import_obsidian12.Modal {
     this.resolved = null;
     this.scopeChoice = "node";
     this.direction = "pull";
+    this.syncModeChoice = "doc";
     this.localFolder = "";
     this.busy = false;
     this.deps = deps;
@@ -6444,11 +6445,40 @@ var AddWikiModal = class extends import_obsidian12.Modal {
     new import_obsidian12.Setting(this.resultEl).setName("\u540C\u6B65\u65B9\u5F0F").setHeading();
     if (target.documentId) {
       this.direction = "pull";
+      this.syncModeChoice = "doc";
       this.resultEl.createEl("div", {
         cls: "setting-item-description",
         text: "\u4EC5\u62C9\u53D6\uFF08\u53EA\u8BFB\uFF09\uFF1A\u628A\u8FD9\u7BC7\u6587\u6863\u62C9\u5230\u672C\u5730\u5E76\u8DDF\u8FDB\u4F5C\u8005\u66F4\u65B0\u3002\u5355\u7BC7\u5206\u4EAB\u6587\u6863\u4E0D\u652F\u6301\u63A8\u9001\u3002"
       });
     } else {
+      this.syncModeChoice = "doc";
+      const modeRow = this.resultEl.createDiv({ cls: "feishu-wiki-option-row" });
+      const modeRadio = modeRow.createEl("input", { type: "radio" });
+      modeRadio.name = "feishu-add-syncmode";
+      modeRadio.checked = true;
+      const modeBox = modeRow.createDiv();
+      modeBox.createEl("div", { text: "\u6587\u6863\u6A21\u5F0F\uFF08\u63A8\u8350\uFF09" });
+      modeBox.createEl("div", {
+        cls: "setting-item-description",
+        text: "\u628A\u98DE\u4E66\u65B0\u7248\u6587\u6863\u62C9\u6210\u672C\u5730 Markdown\uFF0C\u56FE\u7247/\u9644\u4EF6/\u753B\u677F\u81EA\u52A8\u5904\u7406\uFF1B\u8BFE\u7A0B\u5E93\u3001\u5206\u4EAB\u5E93\u90FD\u662F\u8FD9\u79CD"
+      });
+      modeRadio.addEventListener("change", () => {
+        if (modeRadio.checked)
+          this.syncModeChoice = "doc";
+      });
+      const mdRow = this.resultEl.createDiv({ cls: "feishu-wiki-option-row" });
+      const mdRadio = mdRow.createEl("input", { type: "radio" });
+      mdRadio.name = "feishu-add-syncmode";
+      const mdBox = mdRow.createDiv();
+      mdBox.createEl("div", { text: "\u6587\u4EF6\u955C\u50CF\uFF08\u539F\u751F Markdown\uFF09" });
+      mdBox.createEl("div", {
+        cls: "setting-item-description",
+        text: "\u53EA\u540C\u6B65\u77E5\u8BC6\u5E93\u91CC\u771F\u6B63\u7684 .md \u6587\u4EF6\u8282\u70B9\uFF1B\u98DE\u4E66\u6587\u6863\u4E0D\u4F1A\u88AB\u62C9\u53D6"
+      });
+      mdRadio.addEventListener("change", () => {
+        if (mdRadio.checked)
+          this.syncModeChoice = "md";
+      });
       const directionOptions = [
         { value: "pull", label: "\u4EC5\u62C9\u53D6\uFF08\u53EA\u8BFB\uFF09", hint: "\u53EA\u628A\u8FDC\u7AEF\u5185\u5BB9\u62C9\u5230\u672C\u5730\u5B66\u4E60\uFF1B\u51B2\u7A81\u9ED8\u8BA4\u8FDC\u7AEF\u8986\u76D6\u672C\u5730\uFF0C\u672C\u5730\u65E7\u7248\u81EA\u52A8\u53E6\u5B58\u526F\u672C" },
         { value: "both", label: "\u53CC\u5411\u534F\u4F5C", hint: "\u672C\u5730\u4E0E\u8FDC\u7AEF\u4E92\u76F8\u540C\u6B65\uFF1B\u9002\u5408\u4F60\u81EA\u5DF1\u6709\u7F16\u8F91\u6743\u9650\u3001\u4E24\u8FB9\u90FD\u8981\u5199\u7684\u5E93" },
@@ -6584,7 +6614,7 @@ var AddWikiModal = class extends import_obsidian12.Modal {
         rootPageTitle: "",
         includeRootPage: !isSingleDoc && this.scopeChoice === "node",
         localFolder: this.localFolder,
-        syncMode: isSingleDoc ? "doc" : settings.syncMode,
+        syncMode: isSingleDoc ? "doc" : this.syncModeChoice,
         folderMode: settings.folderMode,
         flatSeparator: settings.flatSeparator,
         excludePatterns: settings.excludePatterns,

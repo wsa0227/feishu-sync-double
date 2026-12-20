@@ -41,6 +41,7 @@ export class AddWikiModal extends Modal {
   private resolved: ResolvedTarget | null = null;
   private scopeChoice: "node" | "space" = "node";
   private direction: SyncDirectionProfile = "pull";
+  private syncModeChoice: "md" | "doc" = "doc";
   private localFolder = "";
   private busy = false;
 
@@ -142,11 +143,40 @@ export class AddWikiModal extends Modal {
     new Setting(this.resultEl).setName("同步方式").setHeading();
     if (target.documentId) {
       this.direction = "pull";
+      this.syncModeChoice = "doc";
       this.resultEl.createEl("div", {
         cls: "setting-item-description",
         text: "仅拉取（只读）：把这篇文档拉到本地并跟进作者更新。单篇分享文档不支持推送。",
       });
     } else {
+      // 二开：同步形态。课程/知识库多为飞书文档，默认文档模式；文件镜像适合真正的 .md 文件库
+      this.syncModeChoice = "doc";
+      const modeRow = this.resultEl.createDiv({ cls: "feishu-wiki-option-row" });
+      const modeRadio = modeRow.createEl("input", { type: "radio" });
+      modeRadio.name = "feishu-add-syncmode";
+      modeRadio.checked = true;
+      const modeBox = modeRow.createDiv();
+      modeBox.createEl("div", { text: "文档模式（推荐）" });
+      modeBox.createEl("div", {
+        cls: "setting-item-description",
+        text: "把飞书新版文档拉成本地 Markdown，图片/附件/画板自动处理；课程库、分享库都是这种",
+      });
+      modeRadio.addEventListener("change", () => {
+        if (modeRadio.checked) this.syncModeChoice = "doc";
+      });
+      const mdRow = this.resultEl.createDiv({ cls: "feishu-wiki-option-row" });
+      const mdRadio = mdRow.createEl("input", { type: "radio" });
+      mdRadio.name = "feishu-add-syncmode";
+      const mdBox = mdRow.createDiv();
+      mdBox.createEl("div", { text: "文件镜像（原生 Markdown）" });
+      mdBox.createEl("div", {
+        cls: "setting-item-description",
+        text: "只同步知识库里真正的 .md 文件节点；飞书文档不会被拉取",
+      });
+      mdRadio.addEventListener("change", () => {
+        if (mdRadio.checked) this.syncModeChoice = "md";
+      });
+
       const directionOptions: Array<{ value: SyncDirectionProfile; label: string; hint: string }> = [
         { value: "pull", label: "仅拉取（只读）", hint: "只把远端内容拉到本地学习；冲突默认远端覆盖本地，本地旧版自动另存副本" },
         { value: "both", label: "双向协作", hint: "本地与远端互相同步；适合你自己有编辑权限、两边都要写的库" },
@@ -296,7 +326,7 @@ export class AddWikiModal extends Modal {
         rootPageTitle: "",
         includeRootPage: !isSingleDoc && this.scopeChoice === "node",
         localFolder: this.localFolder,
-        syncMode: isSingleDoc ? "doc" : settings.syncMode,
+        syncMode: isSingleDoc ? "doc" : this.syncModeChoice,
         folderMode: settings.folderMode,
         flatSeparator: settings.flatSeparator,
         excludePatterns: settings.excludePatterns,
