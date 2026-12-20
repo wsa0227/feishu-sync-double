@@ -311,8 +311,9 @@ export interface PluginSettings {
 /**
  * 读取知识库节点并解析公开 /wiki/<token> 链接所需的用户权限。
  * 这两个权限不会由旧版的 wiki:wiki 范围自动替代，必须随 OAuth 请求显式申请。
+ * board:whiteboard:node:read 用于把飞书画板（流程图）渲染成本地 SVG；缺失时画板退化为占位提示。
  */
-export const REQUIRED_OAUTH_SCOPES = ["wiki:node:read", "wiki:node:retrieve"] as const;
+export const REQUIRED_OAUTH_SCOPES = ["wiki:node:read", "wiki:node:retrieve", "board:whiteboard:node:read"] as const;
 
 export function ensureOAuthScopes(scope: string): string {
   const scopes = scope.split(/\s+/).filter(Boolean);

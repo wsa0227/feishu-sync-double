@@ -2,7 +2,9 @@ import { assertRemoteAbsent } from "./guards";
 import type { App } from "obsidian";
 import { TFile } from "obsidian";
 import type { LocalImageUpload, RemoteImageRef, ResolvedImage, RuleContext, RulesFile } from "../convert/rules";
-import { applyRules, collectRemoteFileAttachments, collectRemoteImages, normalizeObsidianMath, publishRulesFingerprint, ruleEnabled, sameAfterCosmeticRules } from "../convert/rules";
+import { applyRules, collectRemoteFileAttachments, collectRemoteImages, collectRemoteWhiteboards, normalizeObsidianMath, publishRulesFingerprint, ruleEnabled, sameAfterCosmeticRules } from "../convert/rules";
+import { renderWhiteboardSvg } from "../convert/whiteboard";
+import { fetchWhiteboardNodes } from "../feishu/board";
 import { buildMarkdownContent, createDocumentFromMarkdown, fetchDocumentMarkdown, updateDocumentFromMarkdown } from "../feishu/docs";
 import type { DocImageBlock, DocNewBlock } from "../feishu/docImages";
 import {
@@ -349,6 +351,10 @@ export async function executeDocPlan(
           const fileDownloads = await prepareRemoteFileAttachments(ctx, fetched, {
             warnings: imageWarnings,
           });
+          // 二开：画板块（<whiteboard>）经画板节点 API 渲染成本地 SVG
+          const whiteboardDownloads = await prepareRemoteWhiteboards(ctx, fetched, {
+            warnings: imageWarnings,
+          });
           const pulled = applyRules(
             "toObsidian",
             fetched,
@@ -359,6 +365,7 @@ export async function executeDocPlan(
               attachmentLinkStyle: settings.attachmentLinkStyle,
               imageDownloads,
               fileDownloads,
+              whiteboardDownloads,
               warnings: imageWarnings,
             },
             ctx.rules,
@@ -964,7 +971,45 @@ async function prepareRemoteImages(
   return map;
 }
 
-/** 二开：附件文件名（保留原扩展名；非法字符已在 source name 里少见，仍做一次净化）。 */
+/** 二开下行编排：画板块 → 画板节点 API → 渲染 SVG → 存附件目录 → 交给 feishu-whiteboard-render 规则改写。 */
+async function prepareRemoteWhiteboards(
+  ctx: DocExecutionContext,
+  fetched: string,
+  options: { warnings: string[] },
+): Promise<Map<string, string>> {
+  const map = new Map<string, string>();
+  if (!ruleEnabled(ctx.rules, "toObsidian", "feishu-whiteboard-render")) return map;
+  const refs = collectRemoteWhiteboards(fetched);
+  if (refs.length === 0) return map;
+
+  const folder = prefixLocalPath(
+    ctx.settings.localFolder ?? "",
+    ctx.settings.attachmentFolder.replace(/\\/g, "/").replace(/^\/+|\/+$/g, ""),
+  );
+
+  for (const ref of refs) {
+    try {
+      const nodes = await fetchWhiteboardNodes(ctx.client, ref.token);
+      const svg = renderWhiteboardSvg(nodes);
+      if (!svg) {
+        options.warnings.push(`画板 ${ref.token} 没有可渲染的节点（未授权或为空），已用占位提示`);
+        continue;
+      }
+      const candidate = await resolveAttachmentPath(ctx, folder, `whiteboard-${ref.token.slice(-8)}.svg`, encodeText(svg));
+      if (!candidate) {
+        options.warnings.push(`画板 SVG whiteboard-${ref.token.slice(-8)}.svg 同名文件过多，未落盘（已用占位提示）`);
+        continue;
+      }
+      if (!existsLocally(ctx.app, candidate)) await writeLocalBytes(ctx.app, candidate, encodeText(svg));
+      ctx.state.images[`wb_${ref.token}`] = { path: candidate, token: ref.token, hash: await ctx.hashText(svg), at: Date.now() };
+      ctx.logger.info(`画板已渲染为 SVG：${candidate}`);
+      map.set(ref.raw, candidate);
+    } catch (error) {
+      options.warnings.push(`画板 ${ref.token} 渲染失败（${describeError(error)}），已用占位提示`);
+    }
+  }
+  return map;
+}
 function attachmentFileName(rawName: string, token: string): string {
   const clean = rawName.replace(/[\\/:*?"<>|\x00-\x1f]/g, "").trim();
   return clean || `attachment-${token.slice(-8)}`;

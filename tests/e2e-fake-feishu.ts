@@ -225,6 +225,9 @@ class FakeFeishu {
   readonly duplicateTitles: { parentNodeToken: string; title: string; objType: string; nodeTokens: string[] }[] = [];
   readonly emptyDownloadTokens = new Set<string>();
   readonly metaRequests: { withUrl: unknown; docTypes: string[] }[] = [];
+  /** 二开：画板 token → 节点列表；boardsDenied 里的 token 模拟未授权 */
+  readonly boards = new Map<string, unknown[]>();
+  readonly boardsDenied = new Set<string>();
   /** POST /nodes 建容器节点的请求记录（含是否带 parent_node_token） */
   readonly nodeCreations: { title: string; hasParentField: boolean; parentNodeToken?: string; nodeToken: string }[] = [];
   /** 置 true 后，parent_type=wiki 的直传会返回错误，用来触发云空间中转兜底路径。 */
@@ -634,6 +637,14 @@ class FakeFeishu {
     if (route === "drive/v1/metas/batch_query" && method === "POST") {
       this.counters.meta += 1;
       return this.batchQuery(JSON.parse(String(options.body)));
+    }
+    if (route.startsWith("board/v1/whiteboards/") && route.endsWith("/nodes") && method === "GET") {
+      const boardToken = segments[4] as string; // open-apis / board / v1 / whiteboards / <token> / nodes
+      const denied = this.boardsDenied.has(boardToken);
+      if (denied) return this.fail(400, 99991679, "Unauthorized. You do not have permission to perform the requested operation on the resource.");
+      const nodes = this.boards.get(boardToken);
+      if (!nodes) return this.fail(404, 1214050, "画板不存在");
+      return this.ok({ nodes, has_more: false, page_token: "" });
     }
     if (/^drive\/v1\/files\/[^/]+$/.test(route) && method === "DELETE") {
       this.counters.deleteFile += 1;
@@ -2578,6 +2589,59 @@ async function main(): Promise<void> {
     }
   });
 
+  await scenario("15g 文档模式：画板（<whiteboard>）渲染为本地 SVG，未授权退化为可见占位", async () => {
+    const fake = new FakeFeishu({ seedRootNode: false });
+    __setRequestUrlHandler(fake.handler);
+    try {
+      // 画板 1：Start → LLM → End 流程图（可渲染）
+      fake.boards.set("wbTokAAAA1111", [
+        { id: "n1", type: "shape", shape_type: "rect", origin_coordinate: { x: 0, y: 40 }, width: 120, height: 48, fill_color: "#EAF2FF", text: { elements: [{ text: "Start" }] } },
+        { id: "n2", type: "shape", shape_type: "ellipse", origin_coordinate: { x: 220, y: 30 }, width: 140, height: 68, fill_color: "#FFF4E5", text: { elements: [{ text: "LLM" }] } },
+        { id: "n3", type: "shape", shape_type: "rect", origin_coordinate: { x: 460, y: 40 }, width: 120, height: 48, fill_color: "#EAF2FF", text: { elements: [{ text: "End" }] } },
+        { id: "e1", type: "connector", endpoints: [{ attach_id: "n1" }, { attach_id: "n2" }] },
+        { id: "e2", type: "connector", endpoints: [{ attach_id: "n2" }, { attach_id: "n3" }] },
+      ]);
+      // 画板 2：模拟未授权
+      fake.boardsDenied.add("wbTokBBBB2222");
+      fake.seedWikiDocument({
+        title: "带画板的讲义",
+        content:
+          "<title>带画板的讲义</title>\n" +
+          "流程如下：<whiteboard token=\"wbTokAAAA1111\"></whiteboard>\n" +
+          "第二张：<whiteboard token=\"wbTokBBBB2222\"></whiteboard>\n",
+      });
+
+      const vaultRoot = path.join(TMP_ROOT, "vault-doc-whiteboard");
+      fs.mkdirSync(vaultRoot, { recursive: true });
+      const h = createDocHarness(fake, vaultRoot, { localFolder: "", conflictPolicy: "remote-wins" });
+
+      const first = await runDocRound(h, "画板第 1 轮：全新拉取", "pull");
+      eq(first.result.plan.counts["create-local"] ?? 0, 1, "create-local 数量");
+      const text = readVaultFile("带画板的讲义.md", vaultRoot);
+      ok(text.includes("![[whiteboard-AAAA1111.svg]]"), `可渲染画板应嵌入 SVG：${text.split("\n").filter(l => l.includes("whiteboard") || l.includes("📐")).join(" / ")}`);
+      ok(text.includes("📐 此处有飞书画板"), "未授权画板应退化为可见占位提示");
+      ok(!text.includes("<whiteboard"), "不应残留 whiteboard 标签");
+      const svgFiles = fs.readdirSync(path.join(vaultRoot, "attachments")).filter((name) => name.endsWith(".svg"));
+      eq(svgFiles.length, 1, "只应落盘 1 个 SVG");
+      const svg = fs.readFileSync(path.join(vaultRoot, "attachments", svgFiles[0]), "utf8");
+      ok(svg.includes("<svg") && svg.includes("Start") && svg.includes("LLM") && svg.includes("End"), "SVG 应包含三个节点文本");
+      ok(svg.includes("marker-end") || svg.includes("line"), "SVG 应包含连线");
+
+      // 清映射重对接：可渲染画板槽位归一判 link；占位与标签的差异按镜像档自动升级（覆盖占位）
+      h.settings.state.docRecords = {};
+      const second = await runDocRound(h, "画板第 2 轮：清映射重对接", "pull");
+      eq(second.result.plan.counts.link ?? 0, 0, "占位与标签不归一（保留升级路径）");
+      eq(second.result.plan.counts.pull ?? 0, 1, `镜像档自动升级：占位被渲染 SVG 覆盖（counts=${JSON.stringify(second.result.plan.counts)}）`);
+      eq(second.result.plan.counts.conflict ?? 0, 0, "不产生冲突");
+      const textAfter = readVaultFile("带画板的讲义.md", vaultRoot);
+      ok(textAfter.includes("![[whiteboard-AAAA1111.svg]]"), "升级后仍是渲染 SVG");
+
+      return "画板渲染为 SVG 嵌入；未授权画板退化为可见占位；重对接 link=0/pull=1（升级语义）";
+    } finally {
+      __setRequestUrlHandler(docFake.handler);
+    }
+  });
+
   await scenario("16 文档模式：无改动重跑（0 次写请求，全部 skip）", async () => {
     const { result, delta } = await runDocRound(dh, "文档模式第 2 轮：没有任何改动");
 
@@ -2721,7 +2785,7 @@ async function main(): Promise<void> {
       "source-format-diagnostics|image-ref-normalize|tab-indent-to-spaces|math-escape-hash|math-trim-inline-spaces|inline-formula-to-block|block-formula-own-paragraph|list-exit-after-hardbreak|native-math|footnote-downgrade|image-upload",
       "默认上行规则",
     );
-    eq(rules.toObsidian.map((rule) => rule.id).join("|"), "feishu-callout-convert|feishu-cite-convert|unescape-image-markup|drop-title-heading|bookmark-to-link|restore-native-math|math-escape-hash|math-trim-inline-spaces|image-download|feishu-file-attachment|restore-image-ref", "默认下行规则");
+    eq(rules.toObsidian.map((rule) => rule.id).join("|"), "feishu-callout-convert|feishu-cite-convert|unescape-image-markup|drop-title-heading|bookmark-to-link|restore-native-math|math-escape-hash|math-trim-inline-spaces|image-download|feishu-file-attachment|feishu-whiteboard-render|restore-image-ref", "默认下行规则");
     ok(rules.toFeishu.every((rule) => Boolean(rule.description)), "每条规则都要有 description");
     for (const rule of rules.toFeishu) {
       if (rule.id === "image-ref-normalize") rule.enabled = false;

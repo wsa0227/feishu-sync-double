@@ -32,6 +32,8 @@ export interface RuleContext {
   imageDownloads?: Map<string, string>;
   /** 二开：下行：文件附件块原文 → 本地 vault 路径（执行器下载好再交给规则改写） */
   fileDownloads?: Map<string, string>;
+  /** 二开：下行：画板块原文 → 本地 SVG 路径（执行器渲染好再交给规则改写；缺失时规则退化为占位提示） */
+  whiteboardDownloads?: Map<string, string>;
   /** 下行：附件链接写法。shortest = 只写文件名（与 Obsidian「最短路径」一致），path = 带附件目录前缀 */
   attachmentLinkStyle?: "shortest" | "path";
   /** 规则跳过/降级的原因，执行器会写进报告与日志 */
@@ -532,8 +534,10 @@ export function normalizeImagesForCompare(content: string): string {
       const match = /(?:^|\/)image-([A-Za-z0-9_-]+)\.[A-Za-z0-9]+$/i.exec(linkpath.trim());
       return match ? slot(match[1]) : raw;
     });
-  // 二开：文件附件同理——计划期是 <figure> 块，本地是 [文件名](附件路径)，按文件名槽位归一
+  // 二开：画板块与本地 SVG 按 token 尾 8 位槽位对齐；占位提示行【故意不归一】——
+  // 授权升级后清映射重对接，占位与标签的差异会按镜像档自动升级为渲染 SVG（本地旧版另有副本）
   return withImages
+    .replace(WHITEBOARD_BLOCK, (_raw: string, token: string) => `{{wb:${token.slice(-8)}}}`)
     .replace(FIGURE_BLOCK, (raw: string) => {
       const name = /(?:\bname\s*=\s*)"([^"]*)"/i.exec(raw)?.[1];
       return name ? `{{file:${decodeXmlText(name).trim()}}}` : raw;
@@ -546,6 +550,8 @@ export function normalizeImagesForCompare(content: string): string {
     })
     .replace(/\[\[([^\]|]+?)(?:\|[^\]]*)?\]\]/g, (raw: string, linkpath: string) => {
       const base = linkpath.trim().split("/").pop() ?? linkpath.trim();
+      const wbMatch = /^whiteboard-([A-Za-z0-9_-]+)\.svg$/i.exec(base);
+      if (wbMatch) return `{{wb:${wbMatch[1]}}}`;
       return /\.[A-Za-z0-9]+$/.test(base) ? `{{file:${base}}}` : raw;
     });
 }
@@ -641,6 +647,64 @@ const feishuFileAttachment: BuiltInRule = {
   },
 };
 
+/** 二开：飞书画板节点（board v1 whiteboards nodes）拉取结果里的块引用。 */
+export interface RemoteWhiteboard {
+  raw: string;
+  token: string;
+}
+
+const WHITEBOARD_BLOCK = /<whiteboard\b[^>]*token="([^"]*)"[^>]*>(?:[\s\S]*?<\/whiteboard>)?/gi;
+
+/** 二开：收集取回内容里的画板块（跳过围栏代码块内部的示例）。 */
+export function collectRemoteWhiteboards(content: string): RemoteWhiteboard[] {
+  const refs: RemoteWhiteboard[] = [];
+  const seen = new Set<string>();
+  const scan = (chunk: string): void => {
+    WHITEBOARD_BLOCK.lastIndex = 0;
+    let match = WHITEBOARD_BLOCK.exec(chunk);
+    while (match) {
+      const raw = match[0];
+      const token = match[1];
+      if (token && !seen.has(token)) {
+        seen.add(token);
+        refs.push({ raw, token });
+      }
+      match = WHITEBOARD_BLOCK.exec(chunk);
+    }
+  };
+  let fenced = false;
+  let buffer = "";
+  for (const line of content.split("\n")) {
+    if (FENCE.test(line)) {
+      fenced = !fenced;
+      scan(buffer);
+      buffer = "";
+      continue;
+    }
+    if (fenced) continue;
+    buffer += `${line}\n`;
+  }
+  scan(buffer);
+  return refs;
+}
+
+/** 二开：飞书画板（流程图）→ 渲染为本地 SVG 或退化为可见占位提示。 */
+const feishuWhiteboardRender: BuiltInRule = {
+  id: "feishu-whiteboard-render",
+  description:
+    "下行：把飞书画板块 <whiteboard token=\"…\">（常为流程图）渲染成本地 SVG 并嵌入笔记。" +
+    "需要 board:whiteboard:node:read 授权；未授权或画板无法渲染时，退化为可见的占位提示行（不会隐形）。",
+  defaultEnabled: true,
+  apply: (input, ctx) => {
+    const downloads = ctx.whiteboardDownloads;
+    return input.replace(WHITEBOARD_BLOCK, (raw) => {
+      const localPath = downloads?.get(raw);
+      if (localPath) return `![[${localPath.split("/").pop() ?? localPath}]]`;
+      return "> [!info] 📐 此处有飞书画板（流程图），暂未导出：请到飞书原文查看";
+    });
+  },
+};
+
 export const BUILT_IN_RULES: Record<RuleDirection, BuiltInRule[]> = {
   toFeishu: [
     sourceDiagnostics,
@@ -655,7 +719,7 @@ export const BUILT_IN_RULES: Record<RuleDirection, BuiltInRule[]> = {
     footnoteDowngrade,
     imageUpload,
   ],
-  toObsidian: [feishuCalloutConvert, feishuCiteConvert, unescapeImageMarkup, dropTitleHeading, bookmarkToLink, restoreNativeMath, mathEscapeHash, mathTrimInlineSpaces, imageDownload, feishuFileAttachment, restoreImageRef],
+  toObsidian: [feishuCalloutConvert, feishuCiteConvert, unescapeImageMarkup, dropTitleHeading, bookmarkToLink, restoreNativeMath, mathEscapeHash, mathTrimInlineSpaces, imageDownload, feishuFileAttachment, feishuWhiteboardRender, restoreImageRef],
 };
 
 function entryOf(rule: BuiltInRule): RuleEntry {

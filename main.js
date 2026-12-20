@@ -173,7 +173,7 @@ var init_types = __esm({
       "dirty-editor": "\u8DF3\u8FC7\uFF08\u7F16\u8F91\u4E2D\uFF09",
       forget: "\u6E05\u7406\u6620\u5C04"
     };
-    REQUIRED_OAUTH_SCOPES = ["wiki:node:read", "wiki:node:retrieve"];
+    REQUIRED_OAUTH_SCOPES = ["wiki:node:read", "wiki:node:retrieve", "board:whiteboard:node:read"];
     CONFLICT_DIR = ".obsidian/feishu-sync/conflicts";
     DEFAULT_SETTINGS = {
       authMode: "user",
@@ -1913,7 +1913,7 @@ function normalizeImagesForCompare(content) {
     const match = /(?:^|\/)image-([A-Za-z0-9_-]+)\.[A-Za-z0-9]+$/i.exec(linkpath.trim());
     return match ? slot(match[1]) : raw;
   });
-  return withImages.replace(FIGURE_BLOCK, (raw) => {
+  return withImages.replace(WHITEBOARD_BLOCK, (_raw, token) => `{{wb:${token.slice(-8)}}}`).replace(FIGURE_BLOCK, (raw) => {
     const name = /(?:\bname\s*=\s*)"([^"]*)"/i.exec(raw)?.[1];
     return name ? `{{file:${decodeXmlText(name).trim()}}}` : raw;
   }).replace(/\[([^\]\n]+)\]\(\s*<?(?:attachments\/)?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)/g, (raw, label, target) => {
@@ -1924,6 +1924,9 @@ function normalizeImagesForCompare(content) {
     return `{{file:${decodeXmlText(label).trim()}}}`;
   }).replace(/\[\[([^\]|]+?)(?:\|[^\]]*)?\]\]/g, (raw, linkpath) => {
     const base = linkpath.trim().split("/").pop() ?? linkpath.trim();
+    const wbMatch = /^whiteboard-([A-Za-z0-9_-]+)\.svg$/i.exec(base);
+    if (wbMatch)
+      return `{{wb:${wbMatch[1]}}}`;
     return /\.[A-Za-z0-9]+$/.test(base) ? `{{file:${base}}}` : raw;
   });
 }
@@ -2001,6 +2004,54 @@ var feishuFileAttachment = {
     return out;
   }
 };
+var WHITEBOARD_BLOCK = /<whiteboard\b[^>]*token="([^"]*)"[^>]*>(?:[\s\S]*?<\/whiteboard>)?/gi;
+function collectRemoteWhiteboards(content) {
+  const refs = [];
+  const seen = /* @__PURE__ */ new Set();
+  const scan = (chunk) => {
+    WHITEBOARD_BLOCK.lastIndex = 0;
+    let match = WHITEBOARD_BLOCK.exec(chunk);
+    while (match) {
+      const raw = match[0];
+      const token = match[1];
+      if (token && !seen.has(token)) {
+        seen.add(token);
+        refs.push({ raw, token });
+      }
+      match = WHITEBOARD_BLOCK.exec(chunk);
+    }
+  };
+  let fenced = false;
+  let buffer = "";
+  for (const line of content.split("\n")) {
+    if (FENCE.test(line)) {
+      fenced = !fenced;
+      scan(buffer);
+      buffer = "";
+      continue;
+    }
+    if (fenced)
+      continue;
+    buffer += `${line}
+`;
+  }
+  scan(buffer);
+  return refs;
+}
+var feishuWhiteboardRender = {
+  id: "feishu-whiteboard-render",
+  description: '\u4E0B\u884C\uFF1A\u628A\u98DE\u4E66\u753B\u677F\u5757 <whiteboard token="\u2026">\uFF08\u5E38\u4E3A\u6D41\u7A0B\u56FE\uFF09\u6E32\u67D3\u6210\u672C\u5730 SVG \u5E76\u5D4C\u5165\u7B14\u8BB0\u3002\u9700\u8981 board:whiteboard:node:read \u6388\u6743\uFF1B\u672A\u6388\u6743\u6216\u753B\u677F\u65E0\u6CD5\u6E32\u67D3\u65F6\uFF0C\u9000\u5316\u4E3A\u53EF\u89C1\u7684\u5360\u4F4D\u63D0\u793A\u884C\uFF08\u4E0D\u4F1A\u9690\u5F62\uFF09\u3002',
+  defaultEnabled: true,
+  apply: (input, ctx) => {
+    const downloads = ctx.whiteboardDownloads;
+    return input.replace(WHITEBOARD_BLOCK, (raw) => {
+      const localPath = downloads?.get(raw);
+      if (localPath)
+        return `![[${localPath.split("/").pop() ?? localPath}]]`;
+      return "> [!info] \u{1F4D0} \u6B64\u5904\u6709\u98DE\u4E66\u753B\u677F\uFF08\u6D41\u7A0B\u56FE\uFF09\uFF0C\u6682\u672A\u5BFC\u51FA\uFF1A\u8BF7\u5230\u98DE\u4E66\u539F\u6587\u67E5\u770B";
+    });
+  }
+};
 var BUILT_IN_RULES = {
   toFeishu: [
     sourceDiagnostics,
@@ -2015,7 +2066,7 @@ var BUILT_IN_RULES = {
     footnoteDowngrade,
     imageUpload
   ],
-  toObsidian: [feishuCalloutConvert, feishuCiteConvert, unescapeImageMarkup, dropTitleHeading, bookmarkToLink, restoreNativeMath, mathEscapeHash, mathTrimInlineSpaces, imageDownload, feishuFileAttachment, restoreImageRef]
+  toObsidian: [feishuCalloutConvert, feishuCiteConvert, unescapeImageMarkup, dropTitleHeading, bookmarkToLink, restoreNativeMath, mathEscapeHash, mathTrimInlineSpaces, imageDownload, feishuFileAttachment, feishuWhiteboardRender, restoreImageRef]
 };
 function entryOf(rule) {
   return { id: rule.id, enabled: rule.defaultEnabled, description: rule.description };
@@ -4537,6 +4588,185 @@ async function buildDocPlan(input) {
 
 // src/sync/docExecutor.ts
 var import_obsidian8 = require("obsidian");
+
+// src/convert/whiteboard.ts
+function num(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : void 0;
+}
+function coordOf(node) {
+  const x = num(node.origin_coordinate?.x) ?? num(node.x);
+  const y = num(node.origin_coordinate?.y) ?? num(node.y);
+  if (x === void 0 || y === void 0)
+    return void 0;
+  return { x, y };
+}
+function textOf(node) {
+  const raw = node.text;
+  if (typeof raw === "string")
+    return raw;
+  if (raw && typeof raw === "object") {
+    const elements = raw.elements;
+    if (Array.isArray(elements)) {
+      return elements.map((element) => typeof element?.text === "string" ? element.text : "").join("");
+    }
+  }
+  return "";
+}
+function escapeXml(value) {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+function textLines(value) {
+  return value.replace(/\r/g, "").split("\n").map((line) => line.trim()).filter((line) => line.length > 0).slice(0, 8);
+}
+function shapePath(shapeType, box) {
+  const shape = (shapeType ?? "").toLowerCase();
+  const cx = box.x + box.w / 2;
+  const cy = box.y + box.h / 2;
+  if (shape.includes("ellipse") || shape.includes("circle") || shape.includes("oval")) {
+    return `<ellipse cx="${cx}" cy="${cy}" rx="${Math.max(2, box.w / 2)}" ry="${Math.max(2, box.h / 2)}" />`;
+  }
+  if (shape.includes("diamond")) {
+    const points = `${cx},${box.y} ${box.x + box.w},${cy} ${cx},${box.y + box.h} ${box.x},${cy}`;
+    return `<polygon points="${points}" />`;
+  }
+  if (shape.includes("triangle")) {
+    const points = `${cx},${box.y} ${box.x + box.w},${box.y + box.h} ${box.x},${box.y + box.h}`;
+    return `<polygon points="${points}" />`;
+  }
+  const radius = Math.min(10, box.w / 4, box.h / 4);
+  return `<rect x="${box.x}" y="${box.y}" width="${Math.max(2, box.w)}" height="${Math.max(2, box.h)}" rx="${radius}" />`;
+}
+function centerOf(boxes, id, fallback) {
+  if (id) {
+    const box = boxes.get(id);
+    if (box)
+      return { x: box.x + box.w / 2, y: box.y + box.h / 2 };
+  }
+  return fallback;
+}
+function renderWhiteboardSvg(nodes) {
+  if (!Array.isArray(nodes) || nodes.length === 0)
+    return void 0;
+  const boxes = /* @__PURE__ */ new Map();
+  const shapes = [];
+  const texts = [];
+  const connectors = [];
+  for (const node of nodes) {
+    if (!node || typeof node !== "object")
+      continue;
+    const type = (node.type ?? "").toLowerCase();
+    const coordinate = coordOf(node);
+    const width2 = num(node.width) ?? 0;
+    const height2 = num(node.height) ?? 0;
+    if (type === "connector" || type === "line" || type === "arrow") {
+      connectors.push(node);
+      continue;
+    }
+    if (!coordinate)
+      continue;
+    if (type === "group")
+      continue;
+    const box = {
+      x: coordinate.x,
+      y: coordinate.y,
+      w: width2 > 0 ? width2 : 120,
+      h: height2 > 0 ? height2 : 44,
+      node
+    };
+    if (node.id)
+      boxes.set(node.id, box);
+    if (type === "text" || !type && textOf(node) && width2 === 0 && height2 === 0) {
+      texts.push({ node, box: { ...box, w: width2 > 0 ? width2 : 200, h: height2 > 0 ? height2 : 24 } });
+    } else {
+      shapes.push({ node, box });
+    }
+  }
+  if (shapes.length === 0 && texts.length === 0 && connectors.length === 0)
+    return void 0;
+  const parts = [];
+  for (const { node, box } of shapes) {
+    const fill = typeof node.fill_color === "string" && node.fill_color ? node.fill_color : "#EAF2FF";
+    const stroke = typeof node.stroke_color === "string" && node.stroke_color ? node.stroke_color : "#4C6B8A";
+    parts.push(`<g fill="${escapeXml(fill)}" stroke="${escapeXml(stroke)}" stroke-width="1.5">${shapePath(node.shape_type ?? node.shape, box)}</g>`);
+    const label = textOf(node);
+    const lines = textLines(label);
+    if (lines.length > 0) {
+      const cx = box.x + box.w / 2;
+      const lineHeight = 14;
+      const startY = box.y + box.h / 2 - (lines.length - 1) * lineHeight / 2 + 4;
+      const tspans = lines.map((line, index) => `<tspan x="${cx}" y="${startY + index * lineHeight}">${escapeXml(line)}</tspan>`).join("");
+      parts.push(`<text font-size="12" fill="#1F2933" text-anchor="middle">${tspans}</text>`);
+    }
+  }
+  for (const { node, box } of texts) {
+    const label = textLines(textOf(node));
+    if (label.length === 0)
+      continue;
+    const lineHeight = 16;
+    const startY = box.y + (box.h > 24 ? box.h / 2 - (label.length - 1) * lineHeight / 2 + 5 : 12);
+    const tspans = label.map((line, index) => `<tspan x="${box.x + 4}" y="${startY + index * lineHeight}">${escapeXml(line)}</tspan>`).join("");
+    parts.push(`<text font-size="13" fill="#1F2933" text-anchor="start">${tspans}</text>`);
+  }
+  const markers = `<defs><marker id="feishu-wb-arrow" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><polygon points="0 0, 9 3.5, 0 7" fill="#4C6B8A" /></marker></defs>`;
+  const connectorParts = [];
+  for (const node of connectors) {
+    const endpoints = Array.isArray(node.endpoints) ? node.endpoints : [];
+    if (endpoints.length < 2)
+      continue;
+    const start = endpoints[0] ?? {};
+    const end = endpoints[endpoints.length - 1] ?? {};
+    const startCoord = { x: num(start.coordinate?.x) ?? 0, y: num(start.coordinate?.y) ?? 0 };
+    const endCoord = { x: num(end.coordinate?.x) ?? 0, y: num(end.coordinate?.y) ?? 0 };
+    const from = centerOf(boxes, start.attach_id ?? start.id, startCoord);
+    const to = centerOf(boxes, end.attach_id ?? end.id, endCoord);
+    const stroke = typeof node.stroke_color === "string" && node.stroke_color ? node.stroke_color : "#4C6B8A";
+    connectorParts.push(
+      `<line x1="${from.x}" y1="${from.y}" x2="${to.x}" y2="${to.y}" stroke="${escapeXml(stroke)}" stroke-width="1.5" marker-end="url(#feishu-wb-arrow)" />`
+    );
+  }
+  const allPoints = [];
+  for (const { box } of shapes)
+    allPoints.push({ x: box.x, y: box.y }, { x: box.x + box.w, y: box.y + box.h });
+  for (const { box } of texts)
+    allPoints.push({ x: box.x, y: box.y }, { x: box.x + box.w, y: box.y + box.h });
+  for (const part of connectorParts) {
+    const match = /x1="([-\d.]+)" y1="([-\d.]+)" x2="([-\d.]+)" y2="([-\d.]+)"/.exec(part);
+    if (match) {
+      allPoints.push({ x: Number(match[1]), y: Number(match[2]) }, { x: Number(match[3]), y: Number(match[4]) });
+    }
+  }
+  if (allPoints.length === 0)
+    return void 0;
+  const minX = Math.min(...allPoints.map((point) => point.x)) - 24;
+  const minY = Math.min(...allPoints.map((point) => point.y)) - 24;
+  const maxX = Math.max(...allPoints.map((point) => point.x)) + 24;
+  const maxY = Math.max(...allPoints.map((point) => point.y)) + 24;
+  const width = Math.max(80, maxX - minX);
+  const height = Math.max(60, maxY - minY);
+  const shift = `translate(${-minX},${-minY})`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${Math.round(width)}" height="${Math.round(height)}" viewBox="0 0 ${Math.round(width)} ${Math.round(height)}">${markers}<g transform="${shift}">${connectorParts.join("")}${parts.join("")}</g></svg>`;
+}
+
+// src/feishu/board.ts
+async function fetchWhiteboardNodes(client, boardToken) {
+  const nodes = [];
+  let pageToken;
+  for (let page = 0; page < 10; page += 1) {
+    const data = await client.json(
+      "GET",
+      `/open-apis/board/v1/whiteboards/${encodeURIComponent(boardToken)}/nodes`,
+      { query: { page_size: 500, ...pageToken ? { page_token: pageToken } : {} } }
+    );
+    const batch = Array.isArray(data?.nodes) ? data.nodes : [];
+    nodes.push(...batch);
+    if (!data?.has_more || !data?.page_token)
+      break;
+    pageToken = data.page_token;
+  }
+  return nodes;
+}
+
+// src/sync/docExecutor.ts
 init_types();
 function two2(value) {
   return String(value).padStart(2, "0");
@@ -4798,6 +5028,9 @@ async function executeDocPlan(plan, ctx, options) {
           const fileDownloads = await prepareRemoteFileAttachments(ctx, fetched, {
             warnings: imageWarnings
           });
+          const whiteboardDownloads = await prepareRemoteWhiteboards(ctx, fetched, {
+            warnings: imageWarnings
+          });
           const pulled = applyRules(
             "toObsidian",
             fetched,
@@ -4808,6 +5041,7 @@ async function executeDocPlan(plan, ctx, options) {
               attachmentLinkStyle: settings.attachmentLinkStyle,
               imageDownloads,
               fileDownloads,
+              whiteboardDownloads,
               warnings: imageWarnings
             },
             ctx.rules
@@ -5358,6 +5592,41 @@ async function prepareRemoteImages(ctx, fetched, options) {
     }
     if (localPath)
       map.set(ref.raw, localPath);
+  }
+  return map;
+}
+async function prepareRemoteWhiteboards(ctx, fetched, options) {
+  const map = /* @__PURE__ */ new Map();
+  if (!ruleEnabled(ctx.rules, "toObsidian", "feishu-whiteboard-render"))
+    return map;
+  const refs = collectRemoteWhiteboards(fetched);
+  if (refs.length === 0)
+    return map;
+  const folder = prefixLocalPath(
+    ctx.settings.localFolder ?? "",
+    ctx.settings.attachmentFolder.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "")
+  );
+  for (const ref of refs) {
+    try {
+      const nodes = await fetchWhiteboardNodes(ctx.client, ref.token);
+      const svg = renderWhiteboardSvg(nodes);
+      if (!svg) {
+        options.warnings.push(`\u753B\u677F ${ref.token} \u6CA1\u6709\u53EF\u6E32\u67D3\u7684\u8282\u70B9\uFF08\u672A\u6388\u6743\u6216\u4E3A\u7A7A\uFF09\uFF0C\u5DF2\u7528\u5360\u4F4D\u63D0\u793A`);
+        continue;
+      }
+      const candidate = await resolveAttachmentPath(ctx, folder, `whiteboard-${ref.token.slice(-8)}.svg`, encodeText(svg));
+      if (!candidate) {
+        options.warnings.push(`\u753B\u677F SVG whiteboard-${ref.token.slice(-8)}.svg \u540C\u540D\u6587\u4EF6\u8FC7\u591A\uFF0C\u672A\u843D\u76D8\uFF08\u5DF2\u7528\u5360\u4F4D\u63D0\u793A\uFF09`);
+        continue;
+      }
+      if (!existsLocally2(ctx.app, candidate))
+        await writeLocalBytes(ctx.app, candidate, encodeText(svg));
+      ctx.state.images[`wb_${ref.token}`] = { path: candidate, token: ref.token, hash: await ctx.hashText(svg), at: Date.now() };
+      ctx.logger.info(`\u753B\u677F\u5DF2\u6E32\u67D3\u4E3A SVG\uFF1A${candidate}`);
+      map.set(ref.raw, candidate);
+    } catch (error) {
+      options.warnings.push(`\u753B\u677F ${ref.token} \u6E32\u67D3\u5931\u8D25\uFF08${describeError(error)}\uFF09\uFF0C\u5DF2\u7528\u5360\u4F4D\u63D0\u793A`);
+    }
   }
   return map;
 }
