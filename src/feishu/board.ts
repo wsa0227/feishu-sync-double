@@ -4,16 +4,26 @@ import type { FeishuClient } from "./client";
 export interface WhiteboardNode {
   id?: string;
   type?: string;
+  x?: number;
+  y?: number;
   origin_coordinate?: { x?: number; y?: number };
   width?: number;
   height?: number;
   rotate?: number;
+  z_index?: number;
   fill_color?: string;
   stroke_color?: string;
   stroke_style?: string;
   shape_type?: string;
+  composite_shape?: { type?: string };
+  shape?: string;
+  style?: { fill_color?: string; border_color?: string; border_style?: string };
   text?: unknown;
   font_size?: number;
+  mind_map?: { parent_id?: string };
+  mind_map_node?: { children?: string[]; parent_id?: string; type?: string };
+  image?: { token?: string };
+  parent_id?: string;
   endpoints?: Array<{ id?: string; attach_id?: string; coordinate?: { x?: number; y?: number } }>;
   [key: string]: unknown;
 }

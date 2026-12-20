@@ -2593,13 +2593,14 @@ async function main(): Promise<void> {
     const fake = new FakeFeishu({ seedRootNode: false });
     __setRequestUrlHandler(fake.handler);
     try {
-      // 画板 1：Start → LLM → End 流程图（可渲染）
+      // 画板 1：Start → LLM → End 流程图（按 board v1 真实返回结构建模）
       fake.boards.set("wbTokAAAA1111", [
-        { id: "n1", type: "shape", shape_type: "rect", origin_coordinate: { x: 0, y: 40 }, width: 120, height: 48, fill_color: "#EAF2FF", text: { elements: [{ text: "Start" }] } },
-        { id: "n2", type: "shape", shape_type: "ellipse", origin_coordinate: { x: 220, y: 30 }, width: 140, height: 68, fill_color: "#FFF4E5", text: { elements: [{ text: "LLM" }] } },
-        { id: "n3", type: "shape", shape_type: "rect", origin_coordinate: { x: 460, y: 40 }, width: 120, height: 48, fill_color: "#EAF2FF", text: { elements: [{ text: "End" }] } },
-        { id: "e1", type: "connector", endpoints: [{ attach_id: "n1" }, { attach_id: "n2" }] },
-        { id: "e2", type: "connector", endpoints: [{ attach_id: "n2" }, { attach_id: "n3" }] },
+        { id: "o1:1", type: "shape", composite_shape: { type: "ellipse" }, x: 220, y: 30, width: 140, height: 68, style: { fill_color: "#f5f5f5", border_color: "#646a73" }, text: { text: "", font_size: 14, horizontal_align: "center", vertical_align: "middle" } },
+        { id: "a1:1", type: "text_shape", x: 165, y: 55, width: 44, height: 26, text: { text: "Start", font_size: 18, font_weight: "bold", text_color: "#1f2329", horizontal_align: "left", vertical_align: "top" }, z_index: 1 },
+        { id: "a1:3", type: "text_shape", x: 255, y: 55, width: 36, height: 26, text: { text: "LLM", font_size: 18, font_weight: "bold", text_color: "#1f2329", horizontal_align: "left", vertical_align: "top" }, z_index: 5 },
+        { id: "a1:2", type: "text_shape", x: 440, y: 55, width: 34, height: 26, text: { text: "End", font_size: 18, font_weight: "bold", text_color: "#1f2329", horizontal_align: "left", vertical_align: "top" }, z_index: 2 },
+        { id: "c1:1", type: "connector", x: 209, y: 64, width: 46, height: 0, connector: { start: { arrow_style: "none", attached_object: { id: "a1:1", position: { x: 1, y: 0.5 } } }, end: { arrow_style: "line_arrow", attached_object: { id: "o1:1", position: { x: 0, y: 0.5 } } }, turning_points: [] }, style: { border_color: "#000000" }, z_index: 3 },
+        { id: "c1:2", type: "connector", x: 360, y: 64, width: 80, height: 0, connector: { start: { arrow_style: "none", attached_object: { id: "o1:1", position: { x: 1, y: 0.5 } } }, end: { arrow_style: "line_arrow", position: { x: 440, y: 64 } }, turning_points: [] }, style: { border_color: "#000000" }, z_index: 4 },
       ]);
       // 画板 2：模拟未授权
       fake.boardsDenied.add("wbTokBBBB2222");

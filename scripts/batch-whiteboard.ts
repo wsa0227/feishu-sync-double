@@ -45,6 +45,16 @@ if (!token) {
 }
 
 const TAG = /<whiteboard\b[^>]*token="([^"]+)"[^>]*>(?:[\s\S]*?<\/whiteboard>)?/g;
+const EMBED = /!\[\[whiteboard-([A-Za-z0-9_-]+)\.svg\]\]/g;
+
+/** --map <file>：token 尾 8 位 → 完整 token（用于嵌入引用已存在、SVG 需重渲染的场景）。 */
+const mapIndex = new Map<string, string>();
+const mapArg = process.argv.indexOf("--map");
+if (mapArg !== -1 && process.argv[mapArg + 1]) {
+  const raw = readFileSync(process.argv[mapArg + 1], "utf8").replace(/^\uFEFF/, "");
+  const map = JSON.parse(raw) as Record<string, string>;
+  for (const [tail, full] of Object.entries(map)) mapIndex.set(tail, full);
+}
 
 function* walk(dir: string): Generator<string> {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -77,13 +87,19 @@ const byToken = new Map<string, string[]>();
 async function main(): Promise<void> {
 for (const file of walk(vault)) {
   const text = readFileSync(file, "utf8");
-  const matches = [...text.matchAll(TAG)];
+  const matches = [...text.matchAll(TAG), ...text.matchAll(EMBED)];
   if (matches.length === 0) continue;
   files.push(file);
   for (const match of matches) {
-    const list = byToken.get(match[1]) ?? [];
+    let tokenValue = match[1];
+    if (!match[0].startsWith("<whiteboard")) {
+      // 嵌入引用只有尾 8 位，需要映射回完整 token
+      tokenValue = mapIndex.get(tokenValue) ?? "";
+      if (!tokenValue) continue;
+    }
+    const list = byToken.get(tokenValue) ?? [];
     list.push(file);
-    byToken.set(match[1], list);
+    byToken.set(tokenValue, list);
   }
 }
 console.log(`扫描完成：${files.length} 篇笔记，${byToken.size} 个不同画板`);
@@ -111,6 +127,8 @@ if (!dry) {
   for (const file of files) {
     let text = readFileSync(file, "utf8");
     let changed = false;
+    const hasEmbeds = EMBED.test(text);
+    EMBED.lastIndex = 0;
     text = text.replace(TAG, (raw, tokenToken: string) => {
       const svg = svgCache.get(tokenToken);
       if (!svg) return raw;
@@ -125,6 +143,20 @@ if (!dry) {
       changed = true;
       return `![[${name}]]`;
     });
+    if (hasEmbeds) {
+      // 嵌入引用已存在：只需确保 SVG 文件是最新渲染
+      for (const match of text.matchAll(EMBED)) {
+        const tail = match[1];
+        const tokenValue = mapIndex.get(tail) ?? tail;
+        const svg = svgCache.get(tokenValue);
+        if (!svg) continue;
+        const target = join(dirname(file), "attachments", `whiteboard-${tail}.svg`);
+        mkdirSync(dirname(target), { recursive: true });
+        writeFileSync(target, svg, "utf8");
+        writtenSvgs += 1;
+        changed = true;
+      }
+    }
     if (changed) {
       writeFileSync(file, text, "utf8");
       updatedFiles += 1;

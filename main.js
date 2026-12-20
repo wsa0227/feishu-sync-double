@@ -4593,147 +4593,252 @@ var import_obsidian8 = require("obsidian");
 function num(value) {
   return typeof value === "number" && Number.isFinite(value) ? value : void 0;
 }
-function coordOf(node) {
-  const x = num(node.origin_coordinate?.x) ?? num(node.x);
-  const y = num(node.origin_coordinate?.y) ?? num(node.y);
-  if (x === void 0 || y === void 0)
-    return void 0;
-  return { x, y };
+function escapeXml(value) {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 function textOf(node) {
   const raw = node.text;
   if (typeof raw === "string")
     return raw;
   if (raw && typeof raw === "object") {
-    const elements = raw.elements;
-    if (Array.isArray(elements)) {
-      return elements.map((element) => typeof element?.text === "string" ? element.text : "").join("");
+    const holder = raw;
+    if (typeof holder.text === "string")
+      return holder.text;
+    if (Array.isArray(holder.elements)) {
+      return holder.elements.map((element) => typeof element?.text === "string" ? element.text : "").join("");
     }
   }
   return "";
 }
-function escapeXml(value) {
-  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+function linesOf(value) {
+  return value.replace(/\r/g, "").split("\n").map((line) => line.trimEnd()).filter((line) => line.length > 0).slice(0, 12);
 }
-function textLines(value) {
-  return value.replace(/\r/g, "").split("\n").map((line) => line.trim()).filter((line) => line.length > 0).slice(0, 8);
-}
-function shapePath(shapeType, box) {
-  const shape = (shapeType ?? "").toLowerCase();
+function shapeElement(shapeType, box, fill, stroke) {
   const cx = box.x + box.w / 2;
   const cy = box.y + box.h / 2;
-  if (shape.includes("ellipse") || shape.includes("circle") || shape.includes("oval")) {
-    return `<ellipse cx="${cx}" cy="${cy}" rx="${Math.max(2, box.w / 2)}" ry="${Math.max(2, box.h / 2)}" />`;
+  const w = Math.max(2, box.w);
+  const h = Math.max(2, box.h);
+  if (shapeType.includes("ellipse") || shapeType.includes("circle") || shapeType.includes("oval")) {
+    return `<ellipse cx="${cx}" cy="${cy}" rx="${w / 2}" ry="${h / 2}" fill="${fill}" stroke="${stroke}" stroke-width="1.5" />`;
   }
-  if (shape.includes("diamond")) {
-    const points = `${cx},${box.y} ${box.x + box.w},${cy} ${cx},${box.y + box.h} ${box.x},${cy}`;
-    return `<polygon points="${points}" />`;
+  if (shapeType.includes("diamond")) {
+    return `<polygon points="${cx},${box.y} ${box.x + box.w},${cy} ${cx},${box.y + box.h} ${box.x},${cy}" fill="${fill}" stroke="${stroke}" stroke-width="1.5" />`;
   }
-  if (shape.includes("triangle")) {
-    const points = `${cx},${box.y} ${box.x + box.w},${box.y + box.h} ${box.x},${box.y + box.h}`;
-    return `<polygon points="${points}" />`;
+  if (shapeType.includes("triangle")) {
+    return `<polygon points="${cx},${box.y} ${box.x + box.w},${box.y + box.h} ${box.x},${box.y + box.h}" fill="${fill}" stroke="${stroke}" stroke-width="1.5" />`;
   }
-  const radius = Math.min(10, box.w / 4, box.h / 4);
-  return `<rect x="${box.x}" y="${box.y}" width="${Math.max(2, box.w)}" height="${Math.max(2, box.h)}" rx="${radius}" />`;
+  const radius = Math.min(12, w / 4, h / 4);
+  return `<rect x="${box.x}" y="${box.y}" width="${w}" height="${h}" rx="${radius}" fill="${fill}" stroke="${stroke}" stroke-width="1.5" />`;
 }
-function centerOf(boxes, id, fallback) {
-  if (id) {
-    const box = boxes.get(id);
-    if (box)
-      return { x: box.x + box.w / 2, y: box.y + box.h / 2 };
+function textStyleOf(node, fallbackFontSize) {
+  const raw = node.text;
+  const value = textOf(node);
+  const fontSize = num(raw?.font_size) ?? fallbackFontSize;
+  const color = typeof raw?.text_color === "string" && raw.text_color ? raw.text_color : "#1f2329";
+  const weight = typeof raw?.font_weight === "string" ? raw.font_weight : "regular";
+  const align = raw?.horizontal_align === "center" ? "middle" : "start";
+  const vertical = raw?.vertical_align === "middle" || raw?.vertical_align === "center" ? "middle" : "top";
+  return { lines: linesOf(value), fontSize, color, bold: weight === "bold", align, vertical };
+}
+function textSpans(lines, anchorX, startY, lineHeight, style) {
+  const weight = style.bold ? ' font-weight="bold"' : "";
+  const tspans = lines.map((line, index) => `<tspan x="${anchorX}" y="${startY + index * lineHeight}">${escapeXml(line)}</tspan>`).join("");
+  return `<text font-size="${style.fontSize}" fill="${escapeXml(style.color)}"${weight} text-anchor="${style.align}">${tspans}</text>`;
+}
+function renderMindMapSvg(nodes, mindMaps) {
+  const byId = /* @__PURE__ */ new Map();
+  for (const node of nodes) {
+    if (node.id)
+      byId.set(node.id, node);
   }
-  return fallback;
+  const childrenOf = /* @__PURE__ */ new Map();
+  const isChild = /* @__PURE__ */ new Set();
+  for (const node of mindMaps) {
+    const children = node.mind_map_node?.children;
+    if (!Array.isArray(children))
+      continue;
+    const ids = children.filter((id) => typeof id === "string" && byId.has(id));
+    childrenOf.set(node.id ?? "", ids);
+    for (const id of ids)
+      isChild.add(id);
+  }
+  const roots = mindMaps.map((node) => node.id ?? "").filter((id) => byId.has(id) && !isChild.has(id));
+  if (roots.length === 0)
+    return void 0;
+  const NODE_HEIGHT = 34;
+  const NODE_GAP = 10;
+  const LEVEL_WIDTH = 250;
+  const FONT = 13;
+  const positioned = [];
+  const edges = [];
+  const measure = (id, depth, cursor2) => {
+    const node = byId.get(id);
+    const label = textOf(node);
+    const children = childrenOf.get(id) ?? [];
+    const width2 = Math.max(90, Math.min(360, label.length * FONT * 0.92 + 28));
+    const x = depth * LEVEL_WIDTH;
+    if (children.length === 0) {
+      const y2 = cursor2.y;
+      cursor2.y += NODE_HEIGHT + NODE_GAP;
+      positioned.push({ x, y: y2, w: width2, h: NODE_HEIGHT, label, bold: depth === 0, color: depth === 0 ? "#4e83fd" : "#1f2329" });
+      return { x, y: y2, bottom: y2 + NODE_HEIGHT };
+    }
+    const childAnchors = [];
+    let firstY = 0;
+    let lastBottom = cursor2.y;
+    for (const childId of children) {
+      const placed = measure(childId, depth + 1, cursor2);
+      childAnchors.push({ x: placed.x, y: placed.y + NODE_HEIGHT / 2 });
+      if (firstY === 0)
+        firstY = placed.y;
+      lastBottom = placed.bottom;
+    }
+    const y = (firstY + lastBottom) / 2 - NODE_HEIGHT / 2;
+    positioned.push({ x, y, w: width2, h: NODE_HEIGHT, label, bold: depth === 0, color: depth === 0 ? "#4e83fd" : "#1f2329" });
+    const center = { x: x + width2, y: y + NODE_HEIGHT / 2 };
+    for (const anchor of childAnchors) {
+      edges.push({ x1: center.x, y1: center.y, x2: anchor.x, y2: anchor.y });
+    }
+    return { x, y, bottom: lastBottom };
+  };
+  const cursor = { y: 20 };
+  for (const root of roots) {
+    measure(root, 0, cursor);
+    cursor.y += 30;
+  }
+  if (positioned.length === 0)
+    return void 0;
+  const parts = [];
+  for (const edge of edges) {
+    const midX = (edge.x1 + edge.x2) / 2;
+    parts.push(`<path d="M${edge.x1},${edge.y1} C${midX},${edge.y1} ${midX},${edge.y2} ${edge.x2},${edge.y2}" fill="none" stroke="#8c9cb5" stroke-width="1.2" />`);
+  }
+  for (const item3 of positioned) {
+    const stroke = item3.bold ? "#4e83fd" : "#a8b8cc";
+    const fill = item3.bold ? "#eef4ff" : "#ffffff";
+    parts.push(shapeElement("rect", { x: item3.x, y: item3.y, w: item3.w, h: item3.h }, fill, stroke));
+    const style = { lines: linesOf(item3.label), fontSize: FONT, color: item3.color, bold: item3.bold, align: "start", vertical: "middle" };
+    parts.push(textSpans(style.lines, item3.x + 10, item3.y + item3.h / 2 - (style.lines.length - 1) * FONT * 1.35 / 2 + FONT * 0.95, FONT * 1.35, style));
+  }
+  const allPoints = [];
+  for (const item3 of positioned)
+    allPoints.push({ x: item3.x, y: item3.y }, { x: item3.x + item3.w, y: item3.y + item3.h });
+  const minX = Math.min(...allPoints.map((point) => point.x)) - 20;
+  const minY = Math.min(...allPoints.map((point) => point.y)) - 20;
+  const maxX = Math.max(...allPoints.map((point) => point.x)) + 20;
+  const maxY = Math.max(...allPoints.map((point) => point.y)) + 20;
+  const width = Math.max(120, maxX - minX);
+  const height = Math.max(80, maxY - minY);
+  const shift = `translate(${-minX},${-minY})`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${Math.round(width)}" height="${Math.round(height)}" viewBox="0 0 ${Math.round(width)} ${Math.round(height)}"><g transform="${shift}">${parts.join("")}</g></svg>`;
 }
 function renderWhiteboardSvg(nodes) {
   if (!Array.isArray(nodes) || nodes.length === 0)
     return void 0;
+  const mindMaps = nodes.filter((node) => String(node.type ?? "").toLowerCase() === "mind_map");
+  if (mindMaps.length >= 3) {
+    const treeSvg = renderMindMapSvg(nodes, mindMaps);
+    if (treeSvg)
+      return treeSvg;
+  }
+  const ordered = [...nodes].filter((node) => node && typeof node === "object").sort((a, b) => (num(a.z_index) ?? 0) - (num(b.z_index) ?? 0));
   const boxes = /* @__PURE__ */ new Map();
-  const shapes = [];
-  const texts = [];
-  const connectors = [];
-  for (const node of nodes) {
-    if (!node || typeof node !== "object")
+  for (const node of ordered) {
+    const x = num(node.x) ?? num(node.origin_coordinate?.x);
+    const y = num(node.y) ?? num(node.origin_coordinate?.y);
+    const w = num(node.width) ?? 0;
+    const h = num(node.height) ?? 0;
+    if (x === void 0 || y === void 0)
       continue;
-    const type = (node.type ?? "").toLowerCase();
-    const coordinate = coordOf(node);
-    const width2 = num(node.width) ?? 0;
-    const height2 = num(node.height) ?? 0;
-    if (type === "connector" || type === "line" || type === "arrow") {
-      connectors.push(node);
-      continue;
-    }
-    if (!coordinate)
-      continue;
-    if (type === "group")
-      continue;
-    const box = {
-      x: coordinate.x,
-      y: coordinate.y,
-      w: width2 > 0 ? width2 : 120,
-      h: height2 > 0 ? height2 : 44,
-      node
-    };
     if (node.id)
-      boxes.set(node.id, box);
-    if (type === "text" || !type && textOf(node) && width2 === 0 && height2 === 0) {
-      texts.push({ node, box: { ...box, w: width2 > 0 ? width2 : 200, h: height2 > 0 ? height2 : 24 } });
-    } else {
-      shapes.push({ node, box });
-    }
+      boxes.set(node.id, { id: node.id, x, y, w, h, z: num(node.z_index) ?? 0 });
   }
-  if (shapes.length === 0 && texts.length === 0 && connectors.length === 0)
-    return void 0;
   const parts = [];
-  for (const { node, box } of shapes) {
-    const fill = typeof node.fill_color === "string" && node.fill_color ? node.fill_color : "#EAF2FF";
-    const stroke = typeof node.stroke_color === "string" && node.stroke_color ? node.stroke_color : "#4C6B8A";
-    parts.push(`<g fill="${escapeXml(fill)}" stroke="${escapeXml(stroke)}" stroke-width="1.5">${shapePath(node.shape_type ?? node.shape, box)}</g>`);
-    const label = textOf(node);
-    const lines = textLines(label);
-    if (lines.length > 0) {
-      const cx = box.x + box.w / 2;
-      const lineHeight = 14;
-      const startY = box.y + box.h / 2 - (lines.length - 1) * lineHeight / 2 + 4;
-      const tspans = lines.map((line, index) => `<tspan x="${cx}" y="${startY + index * lineHeight}">${escapeXml(line)}</tspan>`).join("");
-      parts.push(`<text font-size="12" fill="#1F2933" text-anchor="middle">${tspans}</text>`);
+  const connectorSegments = [];
+  for (const node of ordered) {
+    const type = String(node.type ?? "").toLowerCase();
+    const box = node.id ? boxes.get(node.id) : void 0;
+    if (!box)
+      continue;
+    if (type === "connector") {
+      const connector = node.connector ?? {};
+      const resolveEndpoint = (endpoint) => {
+        if (!endpoint)
+          return void 0;
+        const attachedId = endpoint.attached_object?.id;
+        if (attachedId && endpoint.attached_object?.position) {
+          const target = boxes.get(attachedId);
+          if (target) {
+            return {
+              x: target.x + (num(endpoint.attached_object.position.x) ?? 0.5) * target.w,
+              y: target.y + (num(endpoint.attached_object.position.y) ?? 0.5) * target.h
+            };
+          }
+        }
+        const x = num(endpoint.position?.x);
+        const y = num(endpoint.position?.y);
+        return x !== void 0 && y !== void 0 ? { x, y } : void 0;
+      };
+      const from = resolveEndpoint(connector.start);
+      const to = resolveEndpoint(connector.end);
+      if (!from || !to)
+        continue;
+      const points = (connector.turning_points ?? []).map((point) => ({ x: num(point.x), y: num(point.y) })).filter((point) => point.x !== void 0 && point.y !== void 0).map((point) => ({ x: box.x + point.x, y: box.y + point.y }));
+      const color = typeof node.style?.border_color === "string" && node.style.border_color ? node.style.border_color : "#4C6B8A";
+      connectorSegments.push({
+        from,
+        to,
+        points,
+        arrowEnd: String(connector.end?.arrow_style ?? "").includes("arrow"),
+        arrowStart: String(connector.start?.arrow_style ?? "").includes("arrow"),
+        color
+      });
+      continue;
+    }
+    if (type === "text_shape") {
+      const style2 = textStyleOf(node, 14);
+      if (style2.lines.length === 0)
+        continue;
+      const lineHeight = style2.fontSize * 1.35;
+      const anchorX = box.x + 2;
+      const startY = box.y + style2.fontSize;
+      parts.push(textSpans(style2.lines, anchorX, startY, lineHeight, style2));
+      continue;
+    }
+    const shapeType = String(node.composite_shape?.type ?? node.shape_type ?? node.shape ?? "rect").toLowerCase();
+    if (type && type !== "shape" && !node.composite_shape && !node.shape_type && !node.shape) {
+      continue;
+    }
+    const style = node.style;
+    const fill = typeof style?.fill_color === "string" && style.fill_color ? style.fill_color : "#EAF2FF";
+    const stroke = typeof style?.border_color === "string" && style.border_color ? style.border_color : "#4C6B8A";
+    parts.push(shapeElement(shapeType, box, fill, stroke));
+    const inner = textStyleOf(node, 14);
+    if (inner.lines.length > 0) {
+      const lineHeight = inner.fontSize * 1.35;
+      const anchorX = inner.align === "middle" ? box.x + box.w / 2 : box.x + 8;
+      const blockHeight = inner.lines.length * lineHeight;
+      const startY = inner.vertical === "middle" ? box.y + box.h / 2 - blockHeight / 2 + inner.fontSize : box.y + inner.fontSize + 4;
+      parts.push(textSpans(inner.lines, anchorX, startY, lineHeight, inner));
     }
   }
-  for (const { node, box } of texts) {
-    const label = textLines(textOf(node));
-    if (label.length === 0)
-      continue;
-    const lineHeight = 16;
-    const startY = box.y + (box.h > 24 ? box.h / 2 - (label.length - 1) * lineHeight / 2 + 5 : 12);
-    const tspans = label.map((line, index) => `<tspan x="${box.x + 4}" y="${startY + index * lineHeight}">${escapeXml(line)}</tspan>`).join("");
-    parts.push(`<text font-size="13" fill="#1F2933" text-anchor="start">${tspans}</text>`);
-  }
-  const markers = `<defs><marker id="feishu-wb-arrow" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><polygon points="0 0, 9 3.5, 0 7" fill="#4C6B8A" /></marker></defs>`;
-  const connectorParts = [];
-  for (const node of connectors) {
-    const endpoints = Array.isArray(node.endpoints) ? node.endpoints : [];
-    if (endpoints.length < 2)
-      continue;
-    const start = endpoints[0] ?? {};
-    const end = endpoints[endpoints.length - 1] ?? {};
-    const startCoord = { x: num(start.coordinate?.x) ?? 0, y: num(start.coordinate?.y) ?? 0 };
-    const endCoord = { x: num(end.coordinate?.x) ?? 0, y: num(end.coordinate?.y) ?? 0 };
-    const from = centerOf(boxes, start.attach_id ?? start.id, startCoord);
-    const to = centerOf(boxes, end.attach_id ?? end.id, endCoord);
-    const stroke = typeof node.stroke_color === "string" && node.stroke_color ? node.stroke_color : "#4C6B8A";
-    connectorParts.push(
-      `<line x1="${from.x}" y1="${from.y}" x2="${to.x}" y2="${to.y}" stroke="${escapeXml(stroke)}" stroke-width="1.5" marker-end="url(#feishu-wb-arrow)" />`
-    );
-  }
+  const connectorMarkup = connectorSegments.map((segment) => {
+    const points = [segment.from, ...segment.points, segment.to];
+    const path = points.map((point, index) => `${index === 0 ? "M" : "L"}${point.x},${point.y}`).join(" ");
+    const markerEnd = segment.arrowEnd ? ' marker-end="url(#feishu-wb-arrow)"' : "";
+    const markerStart = segment.arrowStart ? ' marker-start="url(#feishu-wb-arrow-rev)"' : "";
+    return `<path d="${path}" fill="none" stroke="${escapeXml(segment.color)}" stroke-width="1.5"${markerEnd}${markerStart} />`;
+  });
+  if (parts.length === 0 && connectorMarkup.length === 0)
+    return void 0;
   const allPoints = [];
-  for (const { box } of shapes)
+  for (const box of boxes.values()) {
+    if (box.w === 0 && box.h === 0)
+      continue;
     allPoints.push({ x: box.x, y: box.y }, { x: box.x + box.w, y: box.y + box.h });
-  for (const { box } of texts)
-    allPoints.push({ x: box.x, y: box.y }, { x: box.x + box.w, y: box.y + box.h });
-  for (const part of connectorParts) {
-    const match = /x1="([-\d.]+)" y1="([-\d.]+)" x2="([-\d.]+)" y2="([-\d.]+)"/.exec(part);
-    if (match) {
-      allPoints.push({ x: Number(match[1]), y: Number(match[2]) }, { x: Number(match[3]), y: Number(match[4]) });
-    }
+  }
+  for (const segment of connectorSegments) {
+    allPoints.push(segment.from, segment.to, ...segment.points);
   }
   if (allPoints.length === 0)
     return void 0;
@@ -4743,8 +4848,9 @@ function renderWhiteboardSvg(nodes) {
   const maxY = Math.max(...allPoints.map((point) => point.y)) + 24;
   const width = Math.max(80, maxX - minX);
   const height = Math.max(60, maxY - minY);
+  const markers = '<defs><marker id="feishu-wb-arrow" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><polygon points="0 0, 9 3.5, 0 7" fill="#4C6B8A" /></marker><marker id="feishu-wb-arrow-rev" markerWidth="9" markerHeight="7" refX="1" refY="3.5" orient="auto"><polygon points="9 0, 0 3.5, 9 7" fill="#4C6B8A" /></marker></defs>';
   const shift = `translate(${-minX},${-minY})`;
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${Math.round(width)}" height="${Math.round(height)}" viewBox="0 0 ${Math.round(width)} ${Math.round(height)}">${markers}<g transform="${shift}">${connectorParts.join("")}${parts.join("")}</g></svg>`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${Math.round(width)}" height="${Math.round(height)}" viewBox="0 0 ${Math.round(width)} ${Math.round(height)}">${markers}<g transform="${shift}">${parts.join("")}${connectorMarkup.join("")}</g></svg>`;
 }
 
 // src/feishu/board.ts
